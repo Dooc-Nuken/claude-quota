@@ -150,6 +150,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reel", action="store_true", help="arrêter vraiment les sessions (sinon : mode test)")
     ap.add_argument("--seuil", type=float, default=85.0)
+    ap.add_argument("--marge", type=int, default=15, help="pas de coupure si le reset arrive dans moins de N min")
     ap.add_argument("--pourcentage", type=float, help="forcer le pourcentage (test, sans sonde)")
     args = ap.parse_args()
     mode = "RÉEL" if args.reel else "test"
@@ -163,6 +164,9 @@ def main():
     heure_reset = datetime.fromtimestamp(reset).strftime("%H h %M") if reset else "?"
     if pct < args.seuil:
         log(f"[{mode}] 5 h : {pct:.0f} % < {args.seuil:.0f} %, reset {heure_reset}")
+        return 0
+    if reset and reset - time.time() < args.marge * 60:
+        log(f"[{mode}] 5 h : {pct:.0f} %, mais reset à {heure_reset} dans moins de {args.marge} min : rien n'est coupé")
         return 0
 
     procs = processus()
