@@ -190,7 +190,13 @@ def main():
             etat[mode] = reset
             ETAT.write_text(json.dumps(etat), encoding="utf-8")
 
+    # Une seule coupure par fenêtre de 5 h : si dooc relance Claude ensuite, on le laisse faire.
+    if args.reel and tuer and etat.get("coupe") == reset:
+        log("[RÉEL] déjà coupé dans cette fenêtre : on laisse tourner")
+        return 0
     if args.reel and tuer:
+        etat["coupe"] = reset
+        ETAT.write_text(json.dumps(etat), encoding="utf-8")
         # Les PID qui contiennent ce script (lancé depuis une session) passent en dernier.
         moi = set()
         p = os.getpid()
