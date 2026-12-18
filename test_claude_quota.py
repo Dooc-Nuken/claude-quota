@@ -21,6 +21,7 @@ PROCS = {
     30: (1, r"C:\Python314\pythonw.exe", f'pythonw "{q.JARVIS}"'),
     31: (30, str(q.CLAUDE), "claude -p"),
     40: (1, r"C:\Windows\explorer.exe", "explorer"),
+    12: (10, r"C:\Users\Dooc\AppData\Roaming\Claude\claude-code\2.1\claude.exe", "claude --resume"),
 }
 
 
@@ -35,7 +36,13 @@ class Base(unittest.TestCase):
         self.remplacer(q, "JOURNAL", d / "journal.log")
         self.remplacer(q, "ETAT", d / "etat.json")
         self.remplacer(q, "HISTORIQUE", d / "historique_hebdo.json")
-        self.remplacer(q, "processus", lambda: PROCS)
+        self.remplacer(q, "COUPEES", d / "sessions_coupees.json")
+        self.remplacer(q, "REGISTRE", d / "registre")
+        self.remplacer(q, "TRANSCRIPTS", d / "projects")
+        self.procs = dict(PROCS)
+        self.lances = []
+        self.remplacer(q.subprocess, "Popen", lambda cmd, **k: self.lances.append((cmd, k["cwd"])))
+        self.remplacer(q, "processus", lambda: self.procs)
         self.remplacer(q, "notifier", lambda titre, texte: self.notifs.append((titre, texte)) or True)
         self.remplacer(q.subprocess, "run", self.faux_run)
         self.remplacer(q.time, "time", lambda: self.maintenant)
@@ -152,7 +159,7 @@ class Passages(Base):
     def test_5h_coupe_une_fois_et_epargne_jarvis(self):
         self.sonde(90, 32)
         self.sonde(92, 32)
-        self.assertEqual(self.taskkill, [{10, 11, 20}])
+        self.assertEqual(self.taskkill, [{10, 11, 12, 20}])
         self.assertEqual(len(self.notifs), 1)
 
     def test_5h_marge_avant_reset(self):
@@ -168,7 +175,7 @@ class Passages(Base):
     def test_hebdo_coupe_une_fois_meme_si_le_reset_bouge(self):
         self.sonde(21, 70)
         self.sonde(21, 71, reset_hebdo=MARDI + 2)
-        self.assertEqual(self.taskkill, [{10, 11, 20}])
+        self.assertEqual(self.taskkill, [{10, 11, 12, 20}])
         self.assertEqual(len(self.notifs), 1)
 
     def test_plafond_recoupe_une_fois_sans_renotifier(self):
@@ -217,6 +224,130 @@ class Passages(Base):
         self.suivre(20, 25)  # 49 % vendredi soir (sous écoulé + 15), mais 25 points par jour
         self.assertIn("projection au reset > 95 %", self.journal())
         self.assertEqual((len(self.taskkill), len(self.notifs)), (1, 1))
+
+
+class SessionsCoupees(Base):
+    RESET_5H = VENDREDI_SOIR + 4 * q.HEURE
+
+    def setUp(self):
+        super().setUp()
+        self.dossier = q.DONNEES / "mon-projet"
+        for d in (q.REGISTRE, q.TRANSCRIPTS / "p", self.dossier):
+            d.mkdir(parents=True)
+        self.fiche(20, "id-cli", "Ma CLI", "cli", "busy")
+        self.fiche(12, "id-desktop", "Mon Desktop", "claude-desktop", "idle")
+        self.fiche(31, "id-jarvis", "Jarvis", "sdk-cli", "idle")
+        self.transcript("id-cli", [
+            ("user", "<pasted_content id=\"1\">Range le dépôt</pasted_content>"),
+            ("assistant", [{"type": "text", "text": "Je lance les tests."},
+                           {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"description": "Run tests"}}]),
+        ])
+        self.transcript("id-desktop", [
+            ("user", "Quelle heure est-il ?"),
+            ("assistant", [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}]),
+            ("user", [{"type": "tool_result", "tool_use_id": "t2", "content": "20 h"}]),
+            ("assistant", [{"type": "text", "text": "Il est 20 h."}]),
+            ("user", "<system-reminder>rien</system-reminder>"),
+        ])
+
+    def fiche(self, pid, ident, nom, entree, statut):
+        (q.REGISTRE / f"{pid}.json").write_text(json.dumps({
+            "pid": pid, "sessionId": ident, "name": nom, "cwd": str(self.dossier), "entrypoint": entree,
+            "status": statut}), encoding="utf-8")
+
+    def transcript(self, ident, messages):
+        (q.TRANSCRIPTS / "p" / f"{ident}.jsonl").write_text("\n".join(
+            json.dumps({"type": role, "message": {"role": role, "content": c}}) for role, c in messages),
+            encoding="utf-8")
+
+    def coupees(self):
+        return json.loads(q.COUPEES.read_text(encoding="utf-8"))
+
+    def commande(self, *args):
+        sortie = io.StringIO()
+        with contextlib.redirect_stdout(sortie):
+            code = self.lancer(*args)
+        return code, sortie.getvalue()
+
+    def apres_reset(self, minutes, cinq_h=2, hebdo=33):
+        self.maintenant = self.RESET_5H + minutes * 60
+        self.sonde(cinq_h, hebdo, reset_5h=self.RESET_5H + 5 * q.HEURE)
+
+    def test_retient_nom_dossier_type_et_etat_sans_jarvis(self):
+        self.sonde(90, 32)
+        s = {x["id"]: x for x in self.coupees()["sessions"]}
+        self.assertEqual(set(s), {"id-cli", "id-desktop"})
+        cli, desktop = s["id-cli"], s["id-desktop"]
+        self.assertEqual((cli["nom"], cli["type"], cli["occupee"]), ("Ma CLI", "CLI", True))
+        self.assertEqual((cli["derniere_demande"], cli["outil_en_cours"]), ("Range le dépôt", "Bash Run tests"))
+        self.assertEqual((desktop["type"], desktop["occupee"], desktop["outil_en_cours"]), ("Desktop", False, ""))
+        self.assertEqual((desktop["derniere_demande"], desktop["dernier_message"]),
+                         ("Quelle heure est-il ?", "Il est 20 h."))
+
+    def test_mode_test_ne_retient_rien(self):
+        self.sonde(90, 32, args=())
+        self.assertFalse(q.COUPEES.exists())
+
+    def test_une_erreur_n_empeche_pas_la_coupure(self):
+        with mock.patch.object(q, "ou_elle_en_etait", side_effect=KeyError("x")):
+            self.sonde(90, 32)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_annonce_ntfy_une_seule_fois_si_jarvis_ne_lit_pas(self):
+        self.sonde(90, 32)
+        for minute in (2, 4, 8, 10):
+            self.apres_reset(minute)
+        self.assertEqual(len(self.notifs), 2)  # la coupure, puis le retour
+        self.assertIn("2 sessions Claude avaient été coupées", self.notifs[1][1])
+        self.assertTrue(self.notifs[1][0].isascii())
+
+    def test_annonce_lue_par_jarvis_pas_de_ntfy(self):
+        self.sonde(90, 32)
+        self.assertEqual(self.commande("--annonce"), (0, ""))  # trop tôt
+        self.apres_reset(2)
+        self.assertIn("Ma CLI (CLI, dossier mon-projet) : en plein travail (Bash Run tests)",
+                      self.commande("--annonce")[1])
+        self.assertEqual(self.commande("--annonce"), (0, ""))
+        self.apres_reset(20)
+        self.assertEqual(len(self.notifs), 1)
+
+    def test_pas_d_annonce_sans_quota_redescendu(self):
+        self.sonde(90, 32)
+        self.sonde(10, 32)  # avant le reset
+        self.apres_reset(2, cinq_h=50)
+        self.apres_reset(4, hebdo=80)
+        self.apres_reset(6, hebdo=None)
+        self.reponse = ""
+        self.lancer("--reel")
+        self.assertIsNone(self.coupees()["annonce_prete_le"])
+
+    def test_deux_coupures_avant_l_annonce_gardent_toutes_les_sessions(self):
+        self.sonde(90, 32)
+        del self.procs[20]
+        self.sonde(90, 70)
+        self.assertEqual({x["id"] for x in self.coupees()["sessions"]}, {"id-cli", "id-desktop"})
+
+    def test_rien_n_est_relance_tout_seul(self):
+        self.sonde(90, 32)
+        for minute in (2, 10, 60):
+            self.apres_reset(minute)
+        self.assertEqual(self.lances, [])
+
+    def test_relancer_une_seule_fois(self):
+        self.sonde(90, 32)
+        self.assertEqual(self.commande("--relancer", "id-cli")[0], 1)  # encore ouverte
+        self.procs = {}
+        self.assertEqual(self.commande("--relancer", "id-cli")[0], 0)
+        self.assertEqual(self.commande("--relancer", "id-cli")[0], 1)
+        self.assertEqual(self.lances, [([str(q.CLAUDE), "--resume", "id-cli"], str(self.dossier))])
+        self.assertEqual(self.commande("--relancer", "9")[0], 1)
+
+    def test_liste_lisible(self):
+        self.assertIn("Aucune session", self.commande("--sessions")[1])
+        self.sonde(90, 32)
+        sortie = self.commande("--sessions")[1]
+        self.assertIn("id id-cli", sortie)
+        self.assertIn("dernier message de Claude : Il est 20 h.", sortie)
 
 
 if __name__ == "__main__":

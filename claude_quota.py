@@ -19,11 +19,18 @@ Usage :
     python claude_quota.py --seuil 85 --pourcentage 90   (--pourcentage : forcer la valeur, pour tester sans sonde)
     python claude_quota.py --pourcentage-hebdo 70        (même chose pour le quota hebdo)
 Une valeur forcée est refusée avec --reel : un test ne peut rien couper.
-Journal : ~/.local/share/claude-quota/journal.log
+
+Après une coupure, rien n'est relancé tout seul (décision de dooc, 18/12/2026) :
+    python claude_quota.py --sessions       les sessions arrêtées à la dernière coupure, et où elles en étaient
+    python claude_quota.py --annonce        pour Jarvis : le texte à dire si le quota est redescendu, sinon rien.
+                                            Lue ici, l'annonce ne part pas en ntfy.
+    python claude_quota.py --relancer 2     relancer une session choisie (numéro de --sessions, ou id)
+Journal : ~/.local/share/claude-quota/journal.log. Sessions arrêtées : sessions_coupees.json, même dossier.
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -37,9 +44,13 @@ DONNEES = MAISON / ".local" / "share" / "claude-quota"
 JOURNAL = DONNEES / "journal.log"
 ETAT = DONNEES / "etat.json"
 HISTORIQUE = DONNEES / "historique_hebdo.json"
+COUPEES = DONNEES / "sessions_coupees.json"
+REGISTRE = MAISON / ".claude" / "sessions"  # un <pid>.json par session Claude Code ouverte
+TRANSCRIPTS = MAISON / ".claude" / "projects"
 JARVIS = str(MAISON / ".local" / "share" / "jarvis-pc" / "jarvis.py").lower()
 NTFY = "http://192.168.1.150:7861/ntfy/agents"
 NTFY_DIRECT = "http://192.168.1.130/agents"
+NOUVELLE_CONSOLE = 0x00000010  # CREATE_NEW_CONSOLE
 SANS_FENETRE = 0x08000000  # CREATE_NO_WINDOW : pas de console qui clignote toutes les 2 min
 HEURE, JOUR, SEMAINE = 3600, 86400, 7 * 86400
 
@@ -50,12 +61,23 @@ def log(msg):
         f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
 
 
+def env_propre():
+    """Sans les variables d'une session Claude parente (comme Jarvis) : on utilise la connexion de dooc."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "ANTHROPIC"))}
+
+
+def ecrire_json(chemin, donnees):
+    """Écriture en une fois : Jarvis ou un autre passage ne lit jamais un fichier à moitié écrit."""
+    provisoire = chemin.with_suffix(".tmp")
+    provisoire.write_text(json.dumps(donnees, ensure_ascii=False, indent=2), encoding="utf-8")
+    provisoire.replace(chemin)
+
+
 def lire_quota():
     """{"five_hour": (pourcentage 0-100, resetsAt epoch), "seven_day": (...)}, ou None si la sonde n'a rien rendu.
 
     Une fenêtre absente de la réponse est absente du dictionnaire."""
-    # Sans les variables d'une session Claude parente (comme Jarvis) : la sonde utilise la connexion de dooc.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "ANTHROPIC"))}
+    env = env_propre()
     env["VOIX_ABSENT_MIN"] = "1000000"  # au cas où un crochet Stop passerait quand même : pas d'appel à dooc
     cmd = [str(CLAUDE), "-p", "--model", "haiku", "--output-format", "stream-json", "--verbose",
            "--setting-sources", "", "--tools", "", "--system-prompt", ".", "--no-session-persistence",
@@ -115,9 +137,7 @@ def projeter(pct, reset, maintenant):
         mesures.append([int(maintenant), pct, reset])
     anciennes = [m for m in mesures if maintenant - m[0] >= JOUR]
     mesures = mesures[max(0, len(anciennes) - 1):]  # la plus récente de plus de 24 h sert de référence
-    provisoire = HISTORIQUE.with_suffix(".tmp")
-    provisoire.write_text(json.dumps(mesures), encoding="utf-8")
-    provisoire.replace(HISTORIQUE)
+    ecrire_json(HISTORIQUE, mesures)
     if not anciennes:
         return None
     t0, pct0, _ = anciennes[-1]
@@ -185,6 +205,180 @@ def cibles(procs):
     return sorted(descendants(racines, procs) - protegés - {os.getpid()}), protegés
 
 
+def court(texte, n):
+    texte = " ".join(re.sub(r"</?[a-z_-]+[^>]*>", " ", texte).split())
+    return texte if len(texte) <= n else texte[:n - 1] + "…"
+
+
+def ou_elle_en_etait(id_session):
+    """Dernière demande, dernier message de Claude et outil en cours, lus dans le transcript."""
+    demande = message = ""
+    outils = {}
+    for chemin in TRANSCRIPTS.glob(f"*/{id_session}.jsonl"):
+        with open(chemin, encoding="utf-8", errors="replace") as f:
+            for ligne in f:
+                try:
+                    ev = json.loads(ligne)
+                except ValueError:
+                    continue
+                if ev.get("type") not in ("user", "assistant") or ev.get("isSidechain") or ev.get("isMeta"):
+                    continue
+                contenu = (ev.get("message") or {}).get("content") or []
+                if isinstance(contenu, str):
+                    contenu = [{"type": "text", "text": contenu}]
+                for bloc in contenu:
+                    if bloc.get("type") == "tool_use":
+                        precision = (bloc.get("input") or {}).get("description") or ""
+                        outils[bloc.get("id")] = f"{bloc.get('name')} {precision}".strip()
+                    elif bloc.get("type") == "tool_result":
+                        outils.pop(bloc.get("tool_use_id"), None)
+                    elif bloc.get("type") == "text" and bloc["text"].strip():
+                        if ev["type"] == "assistant":
+                            message = bloc["text"]
+                        elif not bloc["text"].startswith(("<system-reminder", "<command-", "<local-command",
+                                                          "<task-notification")):
+                            demande = bloc["text"]
+                            outils = {}  # un outil interrompu avant cette demande n'est plus en cours
+    return {"derniere_demande": court(demande, 300), "dernier_message": court(message, 300),
+            "outil_en_cours": court(list(outils.values())[-1], 150) if outils else ""}
+
+
+def sessions_ouvertes(pids, procs):
+    """Fiches du registre pour ces PID. Une fiche survit à un arrêt forcé : on vérifie que le PID est bien Claude."""
+    fiches = []
+    for pid in pids:
+        if pid not in procs or not est_claude_code(procs[pid][1], procs[pid][2]):
+            continue
+        try:
+            fiche = json.loads((REGISTRE / f"{pid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if fiche.get("sessionId"):
+            fiches.append(fiche)
+    return fiches
+
+
+def lire_coupure():
+    try:
+        return json.loads(COUPEES.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def retenir_sessions(tuer, procs, raison, reset_5h, maintenant):
+    """Écrit COUPEES avant la coupure. Coupure précédente pas encore annoncée : ses sessions restent dans la liste."""
+    sessions = []
+    for fiche in sessions_ouvertes(tuer, procs):
+        s = {"id": fiche["sessionId"], "nom": fiche.get("name") or "sans nom", "dossier": fiche.get("cwd") or "",
+             "type": "Desktop" if fiche.get("entrypoint") == "claude-desktop" else "CLI",
+             "occupee": fiche.get("status") == "busy", "relancee_le": None}
+        try:
+            s.update(ou_elle_en_etait(s["id"]))
+        except OSError as e:
+            log(f"transcript illisible pour {s['id']} : {e}")
+        sessions.append(s)
+    if not sessions:
+        return
+    ancienne = lire_coupure()
+    if ancienne and not ancienne["annoncee_par"]:
+        ids = {s["id"] for s in sessions}
+        sessions = [s for s in ancienne["sessions"] if s["id"] not in ids] + sessions
+    ecrire_json(COUPEES, {"coupee_le": datetime.fromtimestamp(maintenant).isoformat(timespec="seconds"),
+                          "raison": raison, "reset_5h": reset_5h, "annonce_prete_le": None, "annoncee_par": None,
+                          "sessions": sessions})
+    log(f"sessions retenues : {', '.join(s['nom'] for s in sessions)}")
+
+
+def decrire(s, n=100):
+    if s.get("occupee"):
+        etat = "en plein travail" + (f" ({court(s['outil_en_cours'], n)})" if s.get("outil_en_cours") else "")
+    else:
+        etat = "en attente de toi"
+    if s.get("derniere_demande"):
+        etat += f", dernière demande : {court(s['derniere_demande'], n)}"
+    return f"{s['nom']} ({s['type']}, dossier {Path(s['dossier']).name}) : {etat}"
+
+
+def texte_annonce(coupure):
+    s = coupure["sessions"]
+    liste = "\n".join(f"{i}. {decrire(x)}" for i, x in enumerate(s, 1))
+    debut = "1 session Claude avait été coupée" if len(s) == 1 else f"{len(s)} sessions Claude avaient été coupées"
+    return f"Le quota Claude est redescendu. {debut} :\n{liste}\nLesquelles veux-tu relancer ?"
+
+
+def annoncer_retour(quotas, motif_hebdo, maintenant, seuil_bas, delai):
+    """Quota redescendu : l'annonce attend Jarvis (--annonce) pendant `delai` min, puis part en ntfy."""
+    coupure = lire_coupure()
+    if not coupure or coupure["annoncee_par"]:
+        return
+    if not coupure["annonce_prete_le"]:
+        if "five_hour" not in quotas or "seven_day" not in quotas or motif_hebdo:
+            return
+        if maintenant < (coupure["reset_5h"] or 0) or quotas["five_hour"][0] >= seuil_bas:
+            return
+        coupure["annonce_prete_le"] = int(maintenant)
+        ecrire_json(COUPEES, coupure)
+        log(f"quota redescendu : annonce prête pour Jarvis, ntfy dans {delai} min s'il ne la lit pas")
+    elif maintenant - coupure["annonce_prete_le"] >= delai * 60:
+        if notifier("Quota Claude : sessions a relancer ?", texte_annonce(coupure)[:3500]):
+            coupure["annoncee_par"] = "ntfy"
+            ecrire_json(COUPEES, coupure)
+            log("retour du quota annoncé par ntfy")
+
+
+def commande_annonce():
+    coupure = lire_coupure()
+    if coupure and coupure["annonce_prete_le"] and not coupure["annoncee_par"]:
+        print(texte_annonce(coupure))
+        coupure["annoncee_par"] = "jarvis"
+        ecrire_json(COUPEES, coupure)
+        log("retour du quota annoncé par Jarvis")
+    return 0
+
+
+def commande_sessions():
+    coupure = lire_coupure()
+    if not coupure:
+        print("Aucune session coupée.")
+        return 0
+    print(f"Coupure du {coupure['coupee_le']} : {coupure['raison']}")
+    for i, s in enumerate(coupure["sessions"], 1):
+        print(f"\n{i}. {decrire(s, 300)}\n   id {s['id']}\n   dossier {s['dossier']}")
+        if s.get("dernier_message"):
+            print(f"   dernier message de Claude : {s['dernier_message']}")
+        if s["relancee_le"]:
+            print(f"   relancée le {s['relancee_le']}")
+    return 0
+
+
+def commande_relancer(choix):
+    """Ouvre `claude --resume <id>` dans une nouvelle console. Jamais deux fois la même session."""
+    coupure = lire_coupure()
+    sessions = coupure["sessions"] if coupure else []
+    trouvees = [s for i, s in enumerate(sessions, 1) if choix in (str(i), s["id"])]
+    if not trouvees:
+        print(f"Session inconnue : {choix}. Liste : --sessions")
+        return 1
+    s = trouvees[0]
+    if s["relancee_le"]:
+        print(f"{s['nom']} : déjà relancée le {s['relancee_le']}")
+        return 1
+    procs = processus()
+    if any(f["sessionId"] == s["id"] for f in sessions_ouvertes(procs, procs)):
+        print(f"{s['nom']} : déjà ouverte")
+        return 1
+    if not Path(s["dossier"]).is_dir():
+        print(f"{s['nom']} : dossier introuvable, {s['dossier']}")
+        return 1
+    subprocess.Popen([str(CLAUDE), "--resume", s["id"]], cwd=s["dossier"], env=env_propre(),
+                     creationflags=NOUVELLE_CONSOLE)
+    s["relancee_le"] = datetime.now().isoformat(timespec="seconds")
+    ecrire_json(COUPEES, coupure)
+    log(f"session relancée à la demande : {s['nom']} {s['id']}")
+    print(f"{s['nom']} : relancée dans une nouvelle fenêtre")
+    return 0
+
+
 def notifier(titre, texte):
     jeton = (MAISON / ".config" / "ntfy" / "token").read_text().strip()
     for url in (NTFY, NTFY_DIRECT):
@@ -223,7 +417,20 @@ def main():
                     help="usage hebdo, réel ou projeté au reset, à ne pas dépasser")
     ap.add_argument("--pourcentage", type=float, help="forcer le pourcentage 5 h (test, sans sonde)")
     ap.add_argument("--pourcentage-hebdo", type=float, help="forcer le pourcentage hebdo (test, sans sonde)")
+    ap.add_argument("--seuil-bas", type=float, default=30.0,
+                    help="après une coupure, prévenir dooc quand la fenêtre 5 h neuve est sous ce pourcentage")
+    ap.add_argument("--delai-jarvis", type=int, default=5,
+                    help="minutes laissées à Jarvis pour lire l'annonce avant la notification ntfy")
+    ap.add_argument("--sessions", action="store_true", help="afficher les sessions arrêtées à la dernière coupure")
+    ap.add_argument("--annonce", action="store_true", help="pour Jarvis : afficher l'annonce en attente, une fois")
+    ap.add_argument("--relancer", metavar="N|ID", help="relancer une session de la liste --sessions")
     args = ap.parse_args()
+    if args.sessions or args.annonce or args.relancer:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        if args.relancer:
+            return commande_relancer(args.relancer)
+        return commande_annonce() if args.annonce else commande_sessions()
     force = args.pourcentage is not None or args.pourcentage_hebdo is not None
     if force and args.reel:
         ap.error("une valeur forcée sert aux tests : refusée avec --reel")
@@ -244,7 +451,7 @@ def main():
         return 1
 
     # Chaque limite dépassée : clé de notification, clé de coupure, reset, raison, heure du reset.
-    depassements = []
+    depassements, motif = [], None
     if "five_hour" in quotas:
         pct, reset = quotas["five_hour"]
         heure_reset = datetime.fromtimestamp(reset).strftime("%H h %M") if reset else "?"
@@ -276,6 +483,8 @@ def main():
     elif not force:
         log(f"[{mode}] hebdo : inconnu")
 
+    if args.reel:
+        annoncer_retour(quotas, motif, maintenant, args.seuil_bas, args.delai_jarvis)
     if not depassements:
         return 0
 
@@ -310,6 +519,11 @@ def main():
     if args.reel and tuer:
         etat.update({d[1]: d[2] for d in a_couper})
         ETAT.write_text(json.dumps(etat), encoding="utf-8")
+        try:
+            retenir_sessions(tuer, procs, " ; ".join(d[3] for d in a_couper),
+                             quotas.get("five_hour", (0, None))[1], maintenant)
+        except Exception as e:  # la liste est un confort : elle ne doit jamais empêcher la coupure
+            log(f"sessions non retenues : {e!r}")
         # Les PID qui contiennent ce script (lancé depuis une session) passent en dernier.
         moi = set()
         p = os.getpid()
