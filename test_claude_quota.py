@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime
@@ -37,13 +38,14 @@ class Base(unittest.TestCase):
         self.remplacer(q, "ETAT", d / "etat.json")
         self.remplacer(q, "HISTORIQUE", d / "historique_hebdo.json")
         self.remplacer(q, "COUPEES", d / "sessions_coupees.json")
+        self.remplacer(q, "QUOTA", d / "dernier_quota.json")
         self.remplacer(q, "REGISTRE", d / "registre")
         self.remplacer(q, "TRANSCRIPTS", d / "projects")
         self.procs = dict(PROCS)
         self.lances = []
         self.remplacer(q.subprocess, "Popen", lambda cmd, **k: self.lances.append((cmd, k["cwd"])))
         self.remplacer(q, "processus", lambda: self.procs)
-        self.remplacer(q, "notifier", lambda titre, texte: self.notifs.append((titre, texte)) or True)
+        self.remplacer(q, "notifier", lambda titre, texte, **_: self.notifs.append((titre, texte)) or True)
         self.remplacer(q.subprocess, "run", self.faux_run)
         self.remplacer(q.time, "time", lambda: self.maintenant)
 
@@ -256,9 +258,10 @@ class SessionsCoupees(Base):
             "status": statut}), encoding="utf-8")
 
     def transcript(self, ident, messages):
-        (q.TRANSCRIPTS / "p" / f"{ident}.jsonl").write_text("\n".join(
-            json.dumps({"type": role, "message": {"role": role, "content": c}}) for role, c in messages),
-            encoding="utf-8")
+        f = q.TRANSCRIPTS / "p" / f"{ident}.jsonl"
+        f.write_text("\n".join(json.dumps({"type": role, "message": {"role": role, "content": c}})
+                               for role, c in messages), encoding="utf-8")
+        os.utime(f, (VENDREDI_SOIR, VENDREDI_SOIR))
 
     def coupees(self):
         return json.loads(q.COUPEES.read_text(encoding="utf-8"))
@@ -284,6 +287,11 @@ class SessionsCoupees(Base):
         self.assertEqual((desktop["derniere_demande"], desktop["dernier_message"]),
                          ("Quelle heure est-il ?", "Il est 20 h."))
 
+    def test_session_jamais_utilisee_ignoree(self):
+        (q.TRANSCRIPTS / "p" / "id-cli.jsonl").unlink()
+        self.sonde(90, 32)
+        self.assertEqual([x["id"] for x in self.coupees()["sessions"]], ["id-desktop"])
+
     def test_mode_test_ne_retient_rien(self):
         self.sonde(90, 32, args=())
         self.assertFalse(q.COUPEES.exists())
@@ -303,11 +311,11 @@ class SessionsCoupees(Base):
 
     def test_annonce_lue_par_jarvis_pas_de_ntfy(self):
         self.sonde(90, 32)
-        self.assertEqual(self.commande("--annonce"), (0, ""))  # trop tôt
+        self.assertEqual(self.commande("annonce"), (0, ""))  # trop tôt
         self.apres_reset(2)
         self.assertIn("Ma CLI (CLI, dossier mon-projet) : en plein travail (Bash Run tests)",
-                      self.commande("--annonce")[1])
-        self.assertEqual(self.commande("--annonce"), (0, ""))
+                      self.commande("annonce")[1])
+        self.assertEqual(self.commande("annonce"), (0, ""))
         self.apres_reset(20)
         self.assertEqual(len(self.notifs), 1)
 
@@ -335,17 +343,30 @@ class SessionsCoupees(Base):
 
     def test_relancer_une_seule_fois(self):
         self.sonde(90, 32)
-        self.assertEqual(self.commande("--relancer", "id-cli")[0], 1)  # encore ouverte
+        self.assertEqual(self.commande("relancer", "id-cli")[0], 1)  # encore ouverte
         self.procs = {}
-        self.assertEqual(self.commande("--relancer", "id-cli")[0], 0)
-        self.assertEqual(self.commande("--relancer", "id-cli")[0], 1)
+        self.assertEqual(self.commande("relancer", "id-cli")[0], 0)
+        self.assertEqual(self.commande("relancer", "id-cli")[0], 1)
         self.assertEqual(self.lances, [([str(q.CLAUDE), "--resume", "id-cli"], str(self.dossier))])
-        self.assertEqual(self.commande("--relancer", "9")[0], 1)
+        self.assertEqual(self.commande("relancer", "9")[0], 1)
+
+    def test_une_session_rouverte_par_dooc_quitte_la_liste(self):
+        self.sonde(90, 32)
+        self.maintenant += 1800
+        os.utime(q.TRANSCRIPTS / "p" / "id-cli.jsonl", (self.maintenant, self.maintenant))
+        del self.procs[20]
+        self.sonde(90, 70)
+        self.assertEqual({x["id"] for x in self.coupees()["sessions"]}, {"id-desktop"})
+
+    def test_quota_note_pour_la_relance(self):
+        for cinq_h, hebdo, possible in ((60, 32, True), (71, 32, False), (60, 63, False)):
+            self.sonde(cinq_h, hebdo, args=("--reel", "--seuil", "75"))
+            self.assertEqual(json.loads(q.QUOTA.read_text(encoding="utf-8"))["relance_possible"], possible)
 
     def test_liste_lisible(self):
-        self.assertIn("Aucune session", self.commande("--sessions")[1])
+        self.assertIn("Aucune session", self.commande("sessions")[1])
         self.sonde(90, 32)
-        sortie = self.commande("--sessions")[1]
+        sortie = self.commande("sessions")[1]
         self.assertIn("id id-cli", sortie)
         self.assertIn("dernier message de Claude : Il est 20 h.", sortie)
 

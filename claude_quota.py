@@ -21,10 +21,11 @@ Usage :
 Une valeur forcée est refusée avec --reel : un test ne peut rien couper.
 
 Après une coupure, rien n'est relancé tout seul (décision de dooc, 18/12/2026) :
-    python claude_quota.py --sessions       les sessions arrêtées à la dernière coupure, et où elles en étaient
-    python claude_quota.py --annonce        pour Jarvis : le texte à dire si le quota est redescendu, sinon rien.
+    python claude_quota.py sessions         les sessions arrêtées par la coupure, et où elles en étaient
+    python claude_quota.py annonce          pour Jarvis : le texte à dire si le quota est redescendu, sinon rien.
                                             Lue ici, l'annonce ne part pas en ntfy.
-    python claude_quota.py --relancer 2     relancer une session choisie (numéro de --sessions, ou id)
+    python claude_quota.py relancer 2       ouvrir une session choisie (numéro de la liste, ou id)
+    python claude_quota.py relancer --jusqua mardi-7h     tout relancer, sans surveillance : voir relance.py
 Journal : ~/.local/share/claude-quota/journal.log. Sessions arrêtées : sessions_coupees.json, même dossier.
 """
 import argparse
@@ -45,6 +46,7 @@ JOURNAL = DONNEES / "journal.log"
 ETAT = DONNEES / "etat.json"
 HISTORIQUE = DONNEES / "historique_hebdo.json"
 COUPEES = DONNEES / "sessions_coupees.json"
+QUOTA = DONNEES / "dernier_quota.json"  # lu par relance.py
 REGISTRE = MAISON / ".claude" / "sessions"  # un <pid>.json par session Claude Code ouverte
 TRANSCRIPTS = MAISON / ".claude" / "projects"
 JARVIS = str(MAISON / ".local" / "share" / "jarvis-pc" / "jarvis.py").lower()
@@ -265,13 +267,22 @@ def lire_coupure():
         return None
 
 
+def reprise_depuis(s):
+    """Le transcript a bougé après la coupure : dooc a rouvert la session lui-même. 2 min de marge pour l'arrêt."""
+    limite = datetime.fromisoformat(s["coupee_le"]).timestamp() + 120
+    return any(t.stat().st_mtime > limite for t in TRANSCRIPTS.glob(f"*/{s['id']}.jsonl"))
+
+
 def retenir_sessions(tuer, procs, raison, reset_5h, maintenant):
-    """Écrit COUPEES avant la coupure. Coupure précédente pas encore annoncée : ses sessions restent dans la liste."""
+    """Écrit COUPEES avant la coupure. Les sessions d'avant, pas encore relancées, restent 7 jours dans la liste."""
     sessions = []
+    date = datetime.fromtimestamp(maintenant).isoformat(timespec="seconds")
     for fiche in sessions_ouvertes(tuer, procs):
+        if not any(TRANSCRIPTS.glob(f"*/{fiche['sessionId']}.jsonl")):
+            continue  # ouverte mais jamais utilisée : rien à reprendre
         s = {"id": fiche["sessionId"], "nom": fiche.get("name") or "sans nom", "dossier": fiche.get("cwd") or "",
              "type": "Desktop" if fiche.get("entrypoint") == "claude-desktop" else "CLI",
-             "occupee": fiche.get("status") == "busy", "relancee_le": None}
+             "occupee": fiche.get("status") == "busy", "coupee_le": date, "relancee_le": None}
         try:
             s.update(ou_elle_en_etait(s["id"]))
         except OSError as e:
@@ -280,11 +291,12 @@ def retenir_sessions(tuer, procs, raison, reset_5h, maintenant):
     if not sessions:
         return
     ancienne = lire_coupure()
-    if ancienne and not ancienne["annoncee_par"]:
+    if ancienne:
         ids = {s["id"] for s in sessions}
-        sessions = [s for s in ancienne["sessions"] if s["id"] not in ids] + sessions
-    ecrire_json(COUPEES, {"coupee_le": datetime.fromtimestamp(maintenant).isoformat(timespec="seconds"),
-                          "raison": raison, "reset_5h": reset_5h, "annonce_prete_le": None, "annoncee_par": None,
+        semaine = datetime.fromtimestamp(maintenant - SEMAINE).isoformat(timespec="seconds")
+        sessions = [s for s in ancienne["sessions"] if s["id"] not in ids and not s["relancee_le"]
+                    and s["coupee_le"] > semaine and not reprise_depuis(s)] + sessions
+    ecrire_json(COUPEES, {"coupee_le": date, "raison": raison, "reset_5h": reset_5h, "annonce_prete_le": None, "annoncee_par": None,
                           "sessions": sessions})
     log(f"sessions retenues : {', '.join(s['nom'] for s in sessions)}")
 
@@ -307,7 +319,7 @@ def texte_annonce(coupure):
 
 
 def annoncer_retour(quotas, motif_hebdo, maintenant, seuil_bas, delai):
-    """Quota redescendu : l'annonce attend Jarvis (--annonce) pendant `delai` min, puis part en ntfy."""
+    """Quota redescendu : l'annonce attend Jarvis (commande annonce) pendant `delai` min, puis part en ntfy."""
     coupure = lire_coupure()
     if not coupure or coupure["annoncee_par"]:
         return
@@ -357,7 +369,7 @@ def commande_relancer(choix):
     sessions = coupure["sessions"] if coupure else []
     trouvees = [s for i, s in enumerate(sessions, 1) if choix in (str(i), s["id"])]
     if not trouvees:
-        print(f"Session inconnue : {choix}. Liste : --sessions")
+        print(f"Session inconnue : {choix}. Liste : claude_quota.py sessions")
         return 1
     s = trouvees[0]
     if s["relancee_le"]:
@@ -379,12 +391,12 @@ def commande_relancer(choix):
     return 0
 
 
-def notifier(titre, texte):
+def notifier(titre, texte, escalade=True):
     jeton = (MAISON / ".config" / "ntfy" / "token").read_text().strip()
     for url in (NTFY, NTFY_DIRECT):
         req = urllib.request.Request(url, data=texte.encode("utf-8"), method="POST", headers={
             "Authorization": f"Bearer {jeton}", "Title": titre,  # titres en ASCII : en-tête HTTP latin-1
-            "X-Escalade": "voix"})
+            **({"X-Escalade": "voix"} if escalade else {})})
         try:
             urllib.request.urlopen(req, timeout=10)
             return True
@@ -406,6 +418,17 @@ def deja_fait(etat, cle, reset):
     return cle in etat and etat[cle] == reset
 
 
+def noter_quota(quotas, projection, args, maintenant):
+    """Pour relance.py : peut-on travailler ? Un peu avant les seuils de coupure, pour s'arrêter proprement."""
+    if "five_hour" not in quotas or "seven_day" not in quotas:
+        return
+    pct5, (pct7, reset7) = quotas["five_hour"][0], quotas["seven_day"]
+    ecoule = part_ecoulee(reset7 or prochain_mardi_7h(maintenant), maintenant)
+    motif, _ = decision_hebdo(pct7, ecoule, projection, args.marge_hebdo - 3, args.plafond_hebdo - 3)
+    ecrire_json(QUOTA, {"mesure_le": int(maintenant), "relance_possible": pct5 < args.seuil - 5 and not motif,
+                        "resume": f"5 h à {pct5:.0f} %, hebdo à {pct7:.0f} %"})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reel", action="store_true", help="arrêter vraiment les sessions (sinon : mode test)")
@@ -421,16 +444,25 @@ def main():
                     help="après une coupure, prévenir dooc quand la fenêtre 5 h neuve est sous ce pourcentage")
     ap.add_argument("--delai-jarvis", type=int, default=5,
                     help="minutes laissées à Jarvis pour lire l'annonce avant la notification ntfy")
-    ap.add_argument("--sessions", action="store_true", help="afficher les sessions arrêtées à la dernière coupure")
-    ap.add_argument("--annonce", action="store_true", help="pour Jarvis : afficher l'annonce en attente, une fois")
-    ap.add_argument("--relancer", metavar="N|ID", help="relancer une session de la liste --sessions")
+    ap.add_argument("commande", nargs="?", choices=["sessions", "annonce", "relancer"],
+                    help="sans commande : mesurer le quota, et couper si besoin avec --reel")
+    ap.add_argument("choix", nargs="?", help="relancer : numéro ou id d'une session de la liste")
+    ap.add_argument("--jusqua", metavar="HEURE", help="relancer tout jusqu'à cette heure : mardi-7h, 7h30")
+    ap.add_argument("--ici", action="store_true", help="avec --jusqua : rester au premier plan")
     args = ap.parse_args()
-    if args.sessions or args.annonce or args.relancer:
+    if args.commande:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8")
-        if args.relancer:
-            return commande_relancer(args.relancer)
-        return commande_annonce() if args.annonce else commande_sessions()
+        if args.commande == "sessions":
+            return commande_sessions()
+        if args.commande == "annonce":
+            return commande_annonce()
+        if bool(args.choix) == bool(args.jusqua):
+            ap.error("relancer : donner une session (numéro ou id), ou --jusqua HEURE pour tout relancer")
+        if args.choix:
+            return commande_relancer(args.choix)
+        import relance  # ici seulement : relance importe ce module
+        return relance.lancer(args.jusqua, args.ici)
     force = args.pourcentage is not None or args.pourcentage_hebdo is not None
     if force and args.reel:
         ap.error("une valeur forcée sert aux tests : refusée avec --reel")
@@ -451,7 +483,7 @@ def main():
         return 1
 
     # Chaque limite dépassée : clé de notification, clé de coupure, reset, raison, heure du reset.
-    depassements, motif = [], None
+    depassements, motif, projection = [], None, None
     if "five_hour" in quotas:
         pct, reset = quotas["five_hour"]
         heure_reset = datetime.fromtimestamp(reset).strftime("%H h %M") if reset else "?"
@@ -484,6 +516,7 @@ def main():
         log(f"[{mode}] hebdo : inconnu")
 
     if args.reel:
+        noter_quota(quotas, projection, args, maintenant)
         annoncer_retour(quotas, motif, maintenant, args.seuil_bas, args.delai_jarvis)
     if not depassements:
         return 0
