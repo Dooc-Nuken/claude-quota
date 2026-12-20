@@ -164,6 +164,23 @@ class Passages(Base):
         self.assertEqual(self.taskkill, [{10, 11, 12, 20}])
         self.assertEqual(len(self.notifs), 1)
 
+    def test_5h_en_pause(self):
+        def pause(jusqua):
+            (q.DONNEES / "pause_5h.json").write_text(json.dumps({"jusqua": jusqua}))
+        pause(VENDREDI_SOIR + q.HEURE)
+        self.sonde(99, 32)
+        self.assertEqual((self.taskkill, self.notifs), ([], []))
+        self.sonde(99, 96)  # la semaine, elle, coupe toujours
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_5h_pause_perimee_trop_longue_ou_illisible(self):
+        for contenu in ({"jusqua": VENDREDI_SOIR - 1}, {"jusqua": VENDREDI_SOIR + 13 * q.HEURE}, {"jusqua": "x"}, []):
+            with self.subTest(contenu):
+                (q.DONNEES / "pause_5h.json").write_text(json.dumps(contenu))
+                self.assertIsNone(q.pause_5h(VENDREDI_SOIR))
+        self.sonde(99, 32)
+        self.assertEqual(len(self.taskkill), 1)
+
     def test_5h_marge_avant_reset(self):
         self.sonde(90, 32, reset_5h=VENDREDI_SOIR + 600)
         self.assertEqual(self.taskkill, [])
