@@ -70,6 +70,8 @@ La tâche exécute le dossier tel quel : une modification du code est active au 
 
 **Fenêtre de 5 h** : usage supérieur ou égal à `--seuil` (85 % par défaut), sauf si la remise à zéro arrive dans moins de 15 minutes (`--marge`).
 
+Un autre programme peut mettre cette coupure en pause, 12 heures au plus, en écrivant `{"jusqua": <epoch>}` dans `~/.local/share/claude-quota/pause_5h.json`. La fenêtre hebdomadaire reste surveillée.
+
 **Fenêtre hebdomadaire**, si l'une de ces règles est vraie :
 
 - l'usage dépasse la part de semaine écoulée de plus de 15 points (`--marge-hebdo`) ;

@@ -109,6 +109,18 @@ def lire_quota():
     return None
 
 
+def pause_5h(maintenant):
+    """Heure de fin de la pause de la coupure 5 h demandée par un autre programme, ou None.
+
+    Fichier pause_5h.json : {"jusqua": epoch}. Au-delà de 12 h il est ignoré : un fichier oublié ou faux ne doit pas
+    désactiver la coupure pour de bon."""
+    try:
+        jusqua = json.loads((DONNEES / "pause_5h.json").read_text(encoding="utf-8"))["jusqua"]
+        return jusqua if maintenant < jusqua <= maintenant + 12 * HEURE else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def prochain_mardi_7h(maintenant):
     """Reset hebdo de secours, si le serveur ne donne pas resetsAt."""
     d = datetime.fromtimestamp(maintenant)
@@ -498,6 +510,9 @@ def main():
         elif reset and reset - maintenant < args.marge * 60:
             log(f"[{mode}] 5 h : {pct:.0f} %, mais reset à {heure_reset} dans moins de {args.marge} min : "
                 "pas de coupure 5 h")
+        elif pause_5h(maintenant):
+            fin_pause = datetime.fromtimestamp(pause_5h(maintenant)).strftime("%H h %M")
+            log(f"[{mode}] 5 h : {pct:.0f} %, mais coupure 5 h en pause jusqu'à {fin_pause} (pause_5h.json)")
         else:
             log(f"[{mode}] 5 h : {pct:.0f} % >= {args.seuil:.0f} %, reset {heure_reset} : limite dépassée")
             depassements.append((mode, "coupe", reset, f"Limite 5 h à {pct:.0f} %", f"à {heure_reset}"))
