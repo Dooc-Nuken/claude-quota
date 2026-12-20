@@ -1,41 +1,148 @@
 # claude-quota
 
-Coupe les sessions Claude du PC quand un quota est presque épuisé. Jarvis PC est épargné.
+Surveille le quota d'un abonnement Claude sous Windows et arrête les sessions Claude du PC avant qu'il soit épuisé.
 
-- Source : `rate_limit_event` du flux `stream-json` d'une sonde `claude -p` minimale (haiku, ~600 jetons, 0,0002 $). Le serveur y donne les fenêtres `five_hour` et `seven_day`. Sonde muette : rien n'est coupé.
-- Tâche planifiée Windows `claude-quota`, toutes les 2 min, avec `--reel --seuil 75`. Elle exécute ce dossier tel quel : développer dans un worktree, pas ici.
-- Une notification ntfy (sujet `agents`, `X-Escalade: voix`) et une coupure par fenêtre.
-- Données : `~/.local/share/claude-quota/` (`journal.log`, `etat.json`, `historique_hebdo.json`, `dernier_quota.json`, `sessions_coupees.json`).
+Claude a deux limites d'usage : une fenêtre de 5 heures et une fenêtre hebdomadaire. Quelques sessions Claude Code laissées sans surveillance peuvent vider les deux. Ce script, lancé toutes les 2 minutes par le Planificateur de tâches :
+
+1. lit le pourcentage utilisé, donné par le serveur ;
+2. arrête Claude Desktop et les sessions Claude Code si une limite est trop proche ;
+3. note les sessions arrêtées, pour pouvoir les reprendre ensuite.
+
+> [!WARNING]
+> Avec `--reel`, l'arrêt est forcé (`taskkill /F`), y compris pour les programmes lancés par les sessions : shells, serveurs de développement, serveurs MCP. Le travail non enregistré dans ces programmes est perdu. Sans `--reel`, rien n'est arrêté.
+
+## Prérequis
+
+- Windows 10 ou 11.
+- Python 3.9 ou plus récent. Aucun paquet à installer.
+- Claude Code, installé dans `~/.local/bin/claude.exe` et connecté à un abonnement. Pour un autre emplacement, changer `CLAUDE` dans `claude_quota.py`.
+- Facultatif : un sujet [ntfy](https://ntfy.sh) pour les notifications.
+- Pour `relancer --jusqua` seulement : `git` et [`gh`](https://cli.github.com), connecté à GitHub.
+
+## Installation
+
+```powershell
+git clone https://github.com/Dooc-Nuken/claude-quota.git
+cd claude-quota
+python claude_quota.py
+```
+
+La dernière commande fait une mesure en mode test. Le résultat est dans le journal :
+
+```powershell
+Get-Content "$HOME\.local\share\claude-quota\journal.log" -Tail 5 -Encoding UTF8
+```
+
+### Notifications (facultatif)
+
+Deux fichiers dans `~/.config/ntfy/` :
+
+| Fichier | Contenu |
+|---|---|
+| `urls` | Une adresse de sujet par ligne, par exemple `https://ntfy.sh/mon-sujet`. La suivante sert si la précédente échoue. |
+| `token` | Le jeton d'accès, si le sujet est protégé. Il est envoyé à toutes les adresses de `urls`. |
+
+Sans fichier `urls`, le script fonctionne sans notification. Sur `ntfy.sh`, un sujet sans protection est lisible par tous ceux qui en devinent le nom, et l'annonce de retour contient le nom des sessions et leur dernière demande.
+
+### Tâche planifiée
+
+Depuis le dossier du dépôt. Pour observer d'abord les décisions dans le journal sans rien arrêter, retirer `--reel` :
+
+```powershell
+$python = (Get-Command pythonw.exe).Source
+$action = New-ScheduledTaskAction -Execute $python -Argument "`"$PWD\claude_quota.py`" --reel --seuil 85"
+$declencheur = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2)
+$reglages = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName claude-quota -Action $action -Trigger $declencheur -Settings $reglages
+```
+
+`pythonw.exe` évite une console qui s'ouvre toutes les 2 minutes. La tâche tourne quand l'utilisateur est connecté.
+
+```powershell
+Disable-ScheduledTask -TaskName claude-quota      # suspendre
+Enable-ScheduledTask -TaskName claude-quota       # reprendre
+Unregister-ScheduledTask -TaskName claude-quota   # supprimer
+```
+
+La tâche exécute le dossier tel quel : une modification du code est active au passage suivant. Pour développer, utiliser un autre clone ou un worktree.
 
 ## Quand ça coupe
 
-- **5 h** : usage >= `--seuil`, sauf si le reset arrive dans moins de 15 min.
-- **Hebdo** (reset le mardi à 7 h, heure donnée par le serveur), si l'une de ces règles est vraie :
-  - usage > part de semaine écoulée + 15 points (`--marge-hebdo`) ;
-  - usage projeté au reset > 95 %, au rythme des dernières 24 h (ignoré tant qu'il n'y a pas 24 h de mesures) ;
-  - usage > 95 % (`--plafond-hebdo`). Ce plafond coupe une fois de plus, sans nouvelle notification, si une règle précédente a déjà coupé dans la semaine.
+**Fenêtre de 5 h** : usage supérieur ou égal à `--seuil` (85 % par défaut), sauf si la remise à zéro arrive dans moins de 15 minutes (`--marge`).
+
+**Fenêtre hebdomadaire**, si l'une de ces règles est vraie :
+
+- l'usage dépasse la part de semaine écoulée de plus de 15 points (`--marge-hebdo`) ;
+- l'usage projeté à la remise à zéro dépasse 95 %, au rythme des dernières 24 h (règle ignorée tant qu'il n'y a pas 24 h de mesures) ;
+- l'usage dépasse 95 % (`--plafond-hebdo`).
+
+Il y a une seule coupure et une seule notification par fenêtre : si vous rouvrez Claude ensuite, le script vous laisse travailler. Exception : le plafond hebdomadaire coupe une fois de plus, sans nouvelle notification, même si une autre règle a déjà coupé dans la semaine.
+
+Si la mesure échoue, rien n'est arrêté.
 
 ## Après une coupure
 
-Rien ne repart tout seul. Les sessions arrêtées sont notées avec leur nom, leur dossier et où elles en étaient. Quand la fenêtre 5 h est neuve, sous 30 %, et que l'hebdo est raisonnable, l'annonce est prête : Jarvis a 5 min pour la lire, sinon elle part en ntfy.
+Rien ne repart tout seul. Quand une nouvelle fenêtre de 5 h a commencé, que son usage est sous 30 % (`--seuil-bas`) et que l'usage hebdomadaire est raisonnable, une notification donne la liste des sessions arrêtées.
 
-```
-python claude_quota.py sessions                       # la liste, avec l'état de chaque session
-python claude_quota.py annonce                        # pour Jarvis : texte à dire, ou rien
-python claude_quota.py relancer 2                     # ouvrir une session dans une nouvelle console
-python claude_quota.py relancer --jusqua mardi-7h     # tout relancer, sans surveillance
+```powershell
+python claude_quota.py sessions                     # la liste, et où en était chaque session
+python claude_quota.py relancer 2                   # rouvrir la session n° 2 dans une nouvelle console
+python claude_quota.py relancer --jusqua mardi-7h   # tout relancer, sans surveillance
 ```
 
-`relancer --jusqua` travaille en arrière-plan, une tâche à la fois : sessions coupées, puis PR à finir (brouillon, conflit, test rouge, corrections demandées), puis issues `pret-tdd` sans PR et sans `attend-dooc`. Quota trop haut au départ : il attend. Ensuite il s'arrête 5 points avant le seuil 5 h, 3 points avant les seuils hebdo, ou à l'heure donnée. Un travail interrompu retourne dans la liste. Détails et garde-fous : `relance.py`.
+### Relance sans surveillance
+
+> [!WARNING]
+> `relancer --jusqua` fait travailler Claude seul, avec le mode de permission `auto`. Il peut pousser des branches et ouvrir des PR sur vos dépôts GitHub. Lire les garde-fous en tête de `relance.py` avant de s'en servir.
+
+Cette commande travaille en arrière-plan, une tâche à la fois, dans cet ordre :
+
+1. les sessions arrêtées ;
+2. vos PR ouvertes à finir : brouillon, conflit, test rouge, corrections demandées ;
+3. vos issues avec le label `pret-tdd`, sans le label `attend-dooc` et sans PR ouverte.
+
+Elle ne regarde que vos dépôts GitHub clonés dans `~/git`. Ce dossier et les deux labels sont des constantes au début de `relance.py` (`DEPOTS`, `LABEL_PRET`, `LABEL_BLOQUE`).
+
+Elle lit le quota mesuré par la tâche planifiée, qui doit donc tourner avec `--reel`. Si le quota est trop haut au départ, elle attend. Elle s'arrête à l'heure donnée, 5 points avant le seuil de 5 h, ou 3 points avant les seuils hebdomadaires. Un travail interrompu retourne dans la liste.
+
+### Jarvis (facultatif)
+
+Le code mentionne Jarvis, un assistant vocal local qui n'est pas dans ce dépôt. Sans lui, il n'y a rien à faire.
+
+- Le processus Python qui exécute `~/.local/share/jarvis-pc/jarvis.py`, et tout ce qu'il lance, n'est jamais arrêté. Pour épargner un autre script Python, changer `JARVIS` dans `claude_quota.py`.
+- `python claude_quota.py annonce` affiche le texte de retour du quota, une seule fois, pour qu'un assistant le lise. S'il n'est pas lu en 5 minutes (`--delai-jarvis`), il part en notification.
+
+## Comment le quota est lu
+
+Le script lance une requête `claude -p` minimale avec le modèle Haiku (environ 600 jetons). Le flux `stream-json` de la réponse contient un événement `rate_limit_event` avec l'usage des deux fenêtres et leur heure de remise à zéro. Cette requête consomme elle-même un peu de quota à chaque passage.
+
+Si le serveur ne donne pas l'heure de la remise à zéro hebdomadaire, le script suppose le mardi à 7 h (`prochain_mardi_7h`). Adapter cette valeur de secours à votre compte si besoin.
+
+## Données
+
+Tout reste sur le PC, dans `~/.local/share/claude-quota/` :
+
+| Fichier | Contenu |
+|---|---|
+| `journal.log` | Chaque mesure et chaque décision |
+| `etat.json` | Fenêtres déjà notifiées et déjà coupées |
+| `historique_hebdo.json` | Mesures des dernières 24 h, pour la projection |
+| `dernier_quota.json` | Dernière mesure, lue par `relance.py` |
+| `sessions_coupees.json` | Sessions arrêtées, avec des extraits de leur conversation |
+| `relances/`, `travaux/`, `crochets/` | Sorties, worktrees et crochet Git de la relance sans surveillance |
 
 ## Tests
 
-```
-python -m unittest                                    # rien n'est coupé, lancé ni notifié
-python claude_quota.py --pourcentage 90               # forcer la valeur 5 h, sans sonde (notifie « (test) »)
-python claude_quota.py --pourcentage-hebdo 70         # forcer la valeur hebdo
+```powershell
+python test_claude_quota.py
+python test_relance.py
 ```
 
-Une valeur forcée est refusée avec `--reel`.
+Les tests n'arrêtent, ne lancent et ne notifient rien. Pour essayer une décision à la main, sans mesure :
 
-Plan : note du vault `Projets/Projet - Homelab/Plans/2026-12-17 - Plan - Coupure quota Claude.md`.
+```powershell
+python claude_quota.py --pourcentage 90         # forcer la valeur 5 h
+python claude_quota.py --pourcentage-hebdo 70   # forcer la valeur hebdomadaire
+```
+
+Ces deux commandes envoient une notification marquée « (test) » si ntfy est configuré. Une valeur forcée est refusée avec `--reel`.

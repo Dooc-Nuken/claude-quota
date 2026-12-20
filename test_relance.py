@@ -155,7 +155,7 @@ class Relance(Base):
         relance.suivre(MARDI_7H)
         self.assertEqual(self.lances, [])
 
-    def test_session_rouverte_par_dooc_sautee(self):
+    def test_session_rouverte_a_la_main_sautee(self):
         self.liste(("a", True, None))
         (q.TRANSCRIPTS / "p").mkdir(parents=True)
         f = q.TRANSCRIPTS / "p" / "a.jsonl"
@@ -185,7 +185,7 @@ class GitHub(unittest.TestCase):
                self.PR | {"number": 3, "headRefName": "y", "isDraft": True, "author": {"login": "autre"}},
                self.PR | {"number": 4, "headRefName": "z", "statusCheckRollup": [{"conclusion": "FAILURE"}]}]
         issues = [{"number": 46, "title": "a", "labels": []}, {"number": 4, "title": "b", "labels": []},
-                  {"number": 5, "title": "c", "labels": [{"name": "attend-dooc"}]}]
+                  {"number": 5, "title": "c", "labels": [{"name": relance.LABEL_BLOQUE}]}]
         reponses = {"api": {"login": "moi"}, "pr": prs, "issue": issues}
         with mock.patch.object(relance, "commande_json", lambda *c: reponses[c[1]]), \
                 mock.patch.object(relance, "depots_locaux", lambda: {"moi/a": Path("a"), "tiers/b": Path("b")}):

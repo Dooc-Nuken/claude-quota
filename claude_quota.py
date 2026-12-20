@@ -1,5 +1,5 @@
-"""Coupure quota Claude (17/12/2026, demande de dooc) : à 85 % de la limite 5 h, arrête les sessions Claude du PC.
-Depuis le 18/12/2026, même coupure quand le quota hebdomadaire part trop vite (voir decision_hebdo).
+"""Coupure quota Claude : à 85 % de la limite 5 h (--seuil), arrête les sessions Claude du PC.
+Même coupure quand le quota hebdomadaire part trop vite (voir decision_hebdo).
 
 Source du pourcentage : une sonde `claude -p` minimale (haiku, sans outils ni réglages, ~600 jetons) dont le flux
 stream-json contient un `rate_limit_event` renvoyé par le serveur :
@@ -9,9 +9,9 @@ C'est le même chiffre que `rate_limits.five_hour.used_percentage` de la statusl
 sans session interactive ouverte. Pas de chiffre lu = rien n'est coupé.
 
 Arrêtés : Claude Desktop (avec ses sessions Code internes) et tous les `claude.exe` du CLI.
-Épargnés : Jarvis PC (le python qui exécute ~/.local/share/jarvis-pc/jarvis.py) et tout ce qu'il a lancé.
+Épargnés : Jarvis, un assistant vocal local facultatif (le python qui exécute ~/.local/share/jarvis-pc/jarvis.py),
+et tout ce qu'il a lancé. Sans Jarvis sur le PC, cette règle est sans effet.
 Les autres processus lancés par une session arrêtée (shells, serveurs MCP, blender...) sont arrêtés avec elle.
-Les services voix du serveur ne tournent pas sur le PC : ce script n'y touche pas.
 
 Usage :
     python claude_quota.py            mode test : mesure, journalise, notifie « (test) », n'arrête rien
@@ -20,7 +20,7 @@ Usage :
     python claude_quota.py --pourcentage-hebdo 70        (même chose pour le quota hebdo)
 Une valeur forcée est refusée avec --reel : un test ne peut rien couper.
 
-Après une coupure, rien n'est relancé tout seul (décision de dooc, 18/12/2026) :
+Après une coupure, rien n'est relancé tout seul :
     python claude_quota.py sessions         les sessions arrêtées par la coupure, et où elles en étaient
     python claude_quota.py annonce          pour Jarvis : le texte à dire si le quota est redescendu, sinon rien.
                                             Lue ici, l'annonce ne part pas en ntfy.
@@ -50,8 +50,8 @@ QUOTA = DONNEES / "dernier_quota.json"  # lu par relance.py
 REGISTRE = MAISON / ".claude" / "sessions"  # un <pid>.json par session Claude Code ouverte
 TRANSCRIPTS = MAISON / ".claude" / "projects"
 JARVIS = str(MAISON / ".local" / "share" / "jarvis-pc" / "jarvis.py").lower()
-NTFY = "http://192.168.1.150:7861/ntfy/agents"
-NTFY_DIRECT = "http://192.168.1.130/agents"
+NTFY_URLS = MAISON / ".config" / "ntfy" / "urls"  # une adresse de sujet par ligne, essayées dans l'ordre
+NTFY_JETON = MAISON / ".config" / "ntfy" / "token"  # facultatif
 NOUVELLE_CONSOLE = 0x00000010  # CREATE_NEW_CONSOLE
 SANS_FENETRE = 0x08000000  # CREATE_NO_WINDOW : pas de console qui clignote toutes les 2 min
 HEURE, JOUR, SEMAINE = 3600, 86400, 7 * 86400
@@ -64,7 +64,7 @@ def log(msg):
 
 
 def env_propre():
-    """Sans les variables d'une session Claude parente (comme Jarvis) : on utilise la connexion de dooc."""
+    """Sans les variables d'une session Claude parente (comme Jarvis) : on utilise la connexion de l'utilisateur."""
     return {k: v for k, v in os.environ.items() if not k.upper().startswith(("CLAUDE", "ANTHROPIC"))}
 
 
@@ -80,7 +80,7 @@ def lire_quota():
 
     Une fenêtre absente de la réponse est absente du dictionnaire."""
     env = env_propre()
-    env["VOIX_ABSENT_MIN"] = "1000000"  # au cas où un crochet Stop passerait quand même : pas d'appel à dooc
+    env["VOIX_ABSENT_MIN"] = "1000000"  # lu par un crochet Stop d'appel vocal : pas d'appel pour la sonde
     cmd = [str(CLAUDE), "-p", "--model", "haiku", "--output-format", "stream-json", "--verbose",
            "--setting-sources", "", "--tools", "", "--system-prompt", ".", "--no-session-persistence",
            "--max-turns", "1", "ok"]
@@ -268,7 +268,7 @@ def lire_coupure():
 
 
 def reprise_depuis(s):
-    """Le transcript a bougé après la coupure : dooc a rouvert la session lui-même. 2 min de marge pour l'arrêt."""
+    """Le transcript a bougé après la coupure : l'utilisateur a rouvert la session. 2 min de marge pour l'arrêt."""
     limite = datetime.fromisoformat(s["coupee_le"]).timestamp() + 120
     return any(t.stat().st_mtime > limite for t in TRANSCRIPTS.glob(f"*/{s['id']}.jsonl"))
 
@@ -392,10 +392,16 @@ def commande_relancer(choix):
 
 
 def notifier(titre, texte, escalade=True):
-    jeton = (MAISON / ".config" / "ntfy" / "token").read_text().strip()
-    for url in (NTFY, NTFY_DIRECT):
+    """Envoie à la première adresse ntfy qui répond. False si rien n'est parti, ou si ntfy n'est pas configuré."""
+    try:
+        urls = [u.strip() for u in NTFY_URLS.read_text(encoding="utf-8").splitlines() if u.strip()]
+    except FileNotFoundError:
+        return False
+    jeton = NTFY_JETON.read_text().strip() if NTFY_JETON.exists() else ""
+    for url in urls:
         req = urllib.request.Request(url, data=texte.encode("utf-8"), method="POST", headers={
-            "Authorization": f"Bearer {jeton}", "Title": titre,  # titres en ASCII : en-tête HTTP latin-1
+            "Title": titre,  # titres en ASCII : en-tête HTTP latin-1
+            **({"Authorization": f"Bearer {jeton}"} if jeton else {}),
             **({"X-Escalade": "voix"} if escalade else {})})
         try:
             urllib.request.urlopen(req, timeout=10)
@@ -441,7 +447,7 @@ def main():
     ap.add_argument("--pourcentage", type=float, help="forcer le pourcentage 5 h (test, sans sonde)")
     ap.add_argument("--pourcentage-hebdo", type=float, help="forcer le pourcentage hebdo (test, sans sonde)")
     ap.add_argument("--seuil-bas", type=float, default=30.0,
-                    help="après une coupure, prévenir dooc quand la fenêtre 5 h neuve est sous ce pourcentage")
+                    help="après une coupure, prévenir quand la fenêtre 5 h neuve est sous ce pourcentage")
     ap.add_argument("--delai-jarvis", type=int, default=5,
                     help="minutes laissées à Jarvis pour lire l'annonce avant la notification ntfy")
     ap.add_argument("commande", nargs="?", choices=["sessions", "annonce", "relancer"],
@@ -543,7 +549,7 @@ def main():
             etat.update({d[0]: d[2] for d in nouveaux})
             ETAT.write_text(json.dumps(etat), encoding="utf-8")
 
-    # Une seule coupure par fenêtre : si dooc relance Claude ensuite, on le laisse faire. En hebdo, le plafond a
+    # Une seule coupure par fenêtre : si l'utilisateur relance Claude ensuite, on le laisse faire. En hebdo, le plafond a
     # sa propre clé : il coupe encore une fois, même si le rythme a déjà coupé plus tôt dans la semaine.
     a_couper = [d for d in depassements if not deja_fait(etat, d[1], d[2])]
     if args.reel and tuer and not a_couper:
