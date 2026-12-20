@@ -22,7 +22,7 @@ PROCS = {
     30: (1, r"C:\Python314\pythonw.exe", f'pythonw "{q.JARVIS}"'),
     31: (30, str(q.CLAUDE), "claude -p"),
     40: (1, r"C:\Windows\explorer.exe", "explorer"),
-    12: (10, r"C:\Users\Dooc\AppData\Roaming\Claude\claude-code\2.1\claude.exe", "claude --resume"),
+    12: (10, r"C:\Users\moi\AppData\Roaming\Claude\claude-code\2.1\claude.exe", "claude --resume"),
 }
 
 
@@ -84,7 +84,7 @@ class Regle(unittest.TestCase):
     def motif(self, pct, ecoule, projection=None):
         return q.decision_hebdo(pct, ecoule, projection, 15, 95)[0]
 
-    def test_exemple_de_dooc(self):
+    def test_rythme_normal(self):
         self.assertIsNone(self.motif(32, 50, 63))
 
     def test_marge(self):
@@ -350,7 +350,7 @@ class SessionsCoupees(Base):
         self.assertEqual(self.lances, [([str(q.CLAUDE), "--resume", "id-cli"], str(self.dossier))])
         self.assertEqual(self.commande("relancer", "9")[0], 1)
 
-    def test_une_session_rouverte_par_dooc_quitte_la_liste(self):
+    def test_une_session_rouverte_a_la_main_quitte_la_liste(self):
         self.sonde(90, 32)
         self.maintenant += 1800
         os.utime(q.TRANSCRIPTS / "p" / "id-cli.jsonl", (self.maintenant, self.maintenant))
@@ -369,6 +369,45 @@ class SessionsCoupees(Base):
         sortie = self.commande("sessions")[1]
         self.assertIn("id id-cli", sortie)
         self.assertIn("dernier message de Claude : Il est 20 h.", sortie)
+
+
+class Ntfy(unittest.TestCase):
+    """Aucun envoi réel : urlopen est remplacé."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        self.requetes, self.en_panne = [], ()
+        for objet, nom, valeur in ((q, "DONNEES", d), (q, "JOURNAL", d / "journal.log"), (q, "NTFY_URLS", d / "urls"),
+                                   (q, "NTFY_JETON", d / "token"), (q.urllib.request, "urlopen", self.faux_envoi)):
+            p = mock.patch.object(objet, nom, valeur)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def faux_envoi(self, req, **_):
+        self.requetes.append(req)
+        if req.full_url in self.en_panne:
+            raise OSError("panne")
+
+    def test_sans_configuration_rien_n_est_envoye(self):
+        self.assertFalse(q.notifier("Titre", "texte"))
+        self.assertEqual(self.requetes, [])
+
+    def test_adresse_de_secours_et_jeton(self):
+        q.NTFY_URLS.write_text("http://a.test/x\n\nhttp://b.test/x\n", encoding="utf-8")
+        q.NTFY_JETON.write_text("jeton-de-test\n")
+        self.en_panne = ("http://a.test/x",)
+        self.assertTrue(q.notifier("Titre", "texte"))
+        self.assertEqual([r.full_url for r in self.requetes], ["http://a.test/x", "http://b.test/x"])
+        self.assertEqual(self.requetes[1].get_header("Authorization"), "Bearer jeton-de-test")
+        self.assertEqual(self.requetes[1].get_header("X-escalade"), "voix")
+
+    def test_jeton_facultatif(self):
+        q.NTFY_URLS.write_text("http://a.test/x", encoding="utf-8")
+        self.assertTrue(q.notifier("Titre", "texte", escalade=False))
+        self.assertFalse(self.requetes[0].has_header("Authorization"))
+        self.assertFalse(self.requetes[0].has_header("X-escalade"))
 
 
 if __name__ == "__main__":
