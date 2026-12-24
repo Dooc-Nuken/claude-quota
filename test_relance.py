@@ -212,5 +212,28 @@ class Crochet(unittest.TestCase):
             self.assertEqual(accepte.returncode, 0, accepte.stderr)
 
 
+class Worktree(unittest.TestCase):
+    def test_cree_dans_travaux_et_repris_ensuite(self):
+        """Vrai git : le worktree va dans TRAVAUX, pas dans DONNEES, et le clone de l'utilisateur ne bouge pas."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp = Path(tmp)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=tmp, capture_output=True, text=True, check=True).stdout.strip()
+            git("init", "-q", "-b", "main", "distant")
+            git("-C", "distant", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+            git("clone", "-q", "distant", "clone")
+            travail = {"nom": "issue a/b#1", "clone": tmp / "clone", "ref": "main"}
+            with mock.patch.object(relance, "TRAVAUX", tmp / "autre-disque" / "travaux"), \
+                    mock.patch.object(q, "DONNEES", tmp / "donnees"):
+                dossier = relance.preparer_worktree(travail)
+                self.assertEqual(dossier, tmp / "autre-disque" / "travaux" / "issue-a-b-1")
+                self.assertEqual(git("-C", str(dossier), "rev-parse", "HEAD"), git("-C", "distant", "rev-parse", "HEAD"))
+                self.assertEqual(git("-C", str(dossier), "branch", "--show-current"), "")
+                self.assertEqual(git("-C", "clone", "branch", "--show-current"), "main")
+                self.assertEqual(relance.preparer_worktree(travail), dossier)
+            self.assertFalse((tmp / "donnees").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -122,7 +122,7 @@ Si le serveur ne donne pas l'heure de la remise à zéro hebdomadaire, le script
 
 ## Données
 
-Tout reste sur le PC, dans `~/.local/share/claude-quota/` :
+Tout reste sur le PC, dans `~/.local/share/claude-quota/` (sauf les worktrees, voir `travaux/`) :
 
 | Fichier | Contenu |
 |---|---|
@@ -131,7 +131,8 @@ Tout reste sur le PC, dans `~/.local/share/claude-quota/` :
 | `historique_hebdo.json` | Mesures des dernières 24 h, pour la projection |
 | `dernier_quota.json` | Dernière mesure, lue par `relance.py` |
 | `sessions_coupees.json` | Sessions arrêtées, avec des extraits de leur conversation |
-| `relances/`, `travaux/`, `crochets/` | Sorties, worktrees et crochet Git de la relance sans surveillance |
+| `relances/`, `crochets/` | Sorties et crochet Git de la relance sans surveillance |
+| `travaux/` | Worktrees de la relance. Si `D:/git` existe, ils vont dans `D:/git/claude-quota-travaux/` (constante `TRAVAUX` de `relance.py`) |
 
 ## Tests
 

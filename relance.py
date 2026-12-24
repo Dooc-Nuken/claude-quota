@@ -25,6 +25,8 @@ from pathlib import Path
 import claude_quota as q
 
 DEPOTS = q.MAISON / "git"  # dossier qui contient les clones locaux
+# Worktrees des travaux, plusieurs Go chacun une fois compilés : sur D: si D:/git existe, sinon avec les données.
+TRAVAUX = Path("D:/git/claude-quota-travaux") if Path("D:/git").is_dir() else q.DONNEES / "travaux"
 LABEL_PRET = "pret-tdd"  # issue prête à être réalisée sans surveillance
 LABEL_BLOQUE = "attend-dooc"  # issue qui attend une décision humaine
 PORT_VERROU = 47613  # pris tant qu'une relance tourne, libéré par Windows même si elle plante
@@ -163,7 +165,7 @@ def travaux_github():
 
 def preparer_worktree(travail):
     """Un dossier à part : la copie de travail de l'utilisateur n'est jamais touchée. Il est gardé après le travail."""
-    dossier = q.DONNEES / "travaux" / re.sub(r"\W+", "-", travail["nom"])
+    dossier = TRAVAUX / re.sub(r"\W+", "-", travail["nom"])
     if not dossier.exists():
         dossier.parent.mkdir(parents=True, exist_ok=True)
         for args in (["fetch", "origin", travail["ref"]], ["worktree", "add", "--detach", str(dossier), "FETCH_HEAD"]):
