@@ -388,6 +388,136 @@ class SessionsCoupees(Base):
         self.assertIn("dernier message de Claude : Il est 20 h.", sortie)
 
 
+class CoupureLevee(Base):
+    """Nuit (--nuit) et mode libre (commande libre)."""
+    MINUIT = datetime(2026, 12, 19, 0, 30).timestamp()
+
+    def passage(self, cinq_h, hebdo, heure=None, nuit="23h-9h"):
+        self.maintenant = heure or self.maintenant
+        self.sonde(cinq_h, hebdo, reset_5h=self.maintenant + 4 * q.HEURE,
+                   args=("--reel", "--seuil", "75", "--nuit", nuit))
+
+    def libre(self, *args):
+        sortie = io.StringIO()
+        with contextlib.redirect_stdout(sortie):
+            code = self.lancer("libre", *args)
+        return code, sortie.getvalue()
+
+    def possible(self):
+        return json.loads(q.QUOTA.read_text(encoding="utf-8"))["relance_possible"]
+
+    def test_plage(self):
+        def fin(plage, *heure):
+            t = q.fin_de_nuit(q.lire_plage(plage), datetime(2026, 12, 18, *heure).timestamp())
+            return t and datetime.fromtimestamp(t).strftime("%d %Hh%M")
+        self.assertEqual(fin("23h-9h", 22, 59), None)
+        self.assertEqual(fin("23h-9h", 23, 0), "19 09h00")
+        self.assertEqual(fin("23h-9h", 2, 34), "18 09h00")
+        self.assertEqual(fin("23h-9h", 8, 59), "18 09h00")
+        self.assertEqual(fin("23h-9h", 9, 0), None)
+        self.assertEqual(fin("0h30-7h15", 0, 29), None)
+        self.assertEqual(fin("0h30-7h15", 7, 14), "18 07h15")
+        self.assertEqual(fin("0h30-7h15", 7, 15), None)
+        self.assertIsNone(q.fin_de_nuit(None, self.MINUIT))
+
+    def test_plage_illisible_refusee(self):
+        for plage in ("23h", "25h-9h", "23h60-9h", "9h-9h", "9h-8h59", "nuit", ""):
+            with self.subTest(plage), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.lancer("--reel", "--nuit", plage)
+
+    def test_la_nuit_ne_coupe_pas_sur_5h(self):
+        self.passage(99, 32, self.MINUIT)
+        self.assertEqual((self.taskkill, self.notifs), ([], []))
+        self.assertIn("en pause jusqu'au 19/12 à 09 h 00 (nuit)", self.journal())
+
+    def test_la_nuit_coupe_encore_sur_la_semaine(self):
+        self.passage(99, 96, self.MINUIT)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_le_jour_coupe_sur_5h(self):
+        self.passage(76, 32)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_sans_option_la_nuit_coupe(self):
+        self.maintenant = self.MINUIT
+        self.sonde(99, 32, reset_5h=self.MINUIT + 4 * q.HEURE)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_libre_leve_les_deux_coupures_puis_expire(self):
+        code, sortie = self.libre("--jusqua", "21h")
+        self.assertEqual(code, 0)
+        self.assertIn("18/12 à 21 h 00", sortie)
+        self.passage(99, 99)
+        self.assertEqual((self.taskkill, self.notifs), ([], []))
+        self.assertRegex(self.journal(), r"hebdo : 99 %.*usage > 95 %, mais mode libre jusqu'au 18/12 à 21 h 00")
+        self.passage(99, 99, datetime(2026, 12, 18, 21, 0).timestamp())
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_libre_par_defaut_jusqu_au_reset_mesure(self):
+        mercredi = MARDI + q.JOUR
+        self.sonde(21, 32, reset_hebdo=mercredi)
+        self.libre()
+        self.assertEqual(q.fin_libre(self.maintenant), mercredi)
+
+    def test_libre_sans_mesure_valable_demande_une_heure(self):
+        self.assertEqual(self.libre()[0], 1)
+        self.sonde(21, 32)
+        self.maintenant = MARDI + 60  # la dernière mesure date de la semaine d'avant
+        self.assertEqual(self.libre()[0], 1)
+        self.assertIsNone(q.fin_libre(self.maintenant))
+
+    def test_libre_s_arrete_si_la_semaine_est_remise_a_zero_en_avance(self):
+        self.sonde(21, 90)
+        taskkill = len(self.taskkill)
+        self.libre()
+        self.sonde(21, 99, reset_hebdo=MARDI + 2)  # même semaine : l'heure donnée par le serveur bouge un peu
+        self.assertEqual(len(self.taskkill), taskkill)
+        self.sonde(21, 70, reset_hebdo=VENDREDI_SOIR + q.SEMAINE)
+        self.assertEqual(len(self.taskkill), taskkill + 1)
+        self.assertIsNone(q.fin_libre(self.maintenant))
+
+    def test_libre_jusqu_a_une_heure_survit_a_la_remise_a_zero(self):
+        self.sonde(21, 32)
+        self.libre("--jusqua", "21h")
+        self.sonde(21, 70, reset_hebdo=VENDREDI_SOIR + q.SEMAINE)
+        self.assertEqual(self.taskkill, [])
+
+    def test_libre_stop(self):
+        self.sonde(21, 32)
+        self.assertEqual(self.libre()[0], 0)
+        self.libre("stop")
+        self.libre("stop")  # déjà arrêté : pas d'erreur
+        self.passage(21, 96)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_libre_refuse_ce_qu_il_ne_comprend_pas(self):
+        self.assertEqual(self.libre("--jusqua", "demain")[0], 1)
+        for args in (("oui",), ("stop", "--jusqua", "9h")):
+            with self.subTest(args), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.lancer("libre", *args)
+        self.assertIsNone(q.fin_libre(self.maintenant))
+
+    def test_libre_trop_long_ignore(self):
+        (q.DONNEES / "libre.json").write_text(json.dumps({"jusqua": VENDREDI_SOIR + q.SEMAINE + 60}))
+        self.passage(99, 32)
+        self.assertEqual(len(self.taskkill), 1)
+
+    def test_relance_groupee_suit_la_coupure(self):
+        self.passage(90, 32)
+        self.assertFalse(self.possible())
+        self.passage(90, 32, self.MINUIT)
+        self.assertTrue(self.possible())
+        self.passage(97, 32, self.MINUIT)
+        self.assertFalse(self.possible())
+        self.passage(21, 93, self.MINUIT)
+        self.assertFalse(self.possible())
+        self.libre()
+        self.passage(21, 93)
+        self.assertTrue(self.possible())
+        self.passage(21, 97)
+        self.assertFalse(self.possible())
+
+
 class Ntfy(unittest.TestCase):
     """Aucun envoi réel : urlopen est remplacé."""
 
