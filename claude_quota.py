@@ -26,6 +26,12 @@ Après une coupure, rien n'est relancé tout seul :
                                             Lue ici, l'annonce ne part pas en ntfy.
     python claude_quota.py relancer 2       ouvrir une session choisie (numéro de la liste, ou id)
     python claude_quota.py relancer --jusqua mardi-7h     tout relancer, sans surveillance : voir relance.py
+
+Lever la coupure :
+    --nuit 23h-9h                           (tâche planifiée) pas de coupure 5 h dans cette plage, toutes les nuits
+    python claude_quota.py libre            aucune coupure, 5 h et semaine, jusqu'à la remise à zéro de la semaine
+    python claude_quota.py libre --jusqua 9h     la même chose jusqu'à cette heure
+    python claude_quota.py libre stop       surveiller à nouveau
 Journal : ~/.local/share/claude-quota/journal.log. Sessions arrêtées : sessions_coupees.json, même dossier.
 """
 import argparse
@@ -55,6 +61,7 @@ NTFY_JETON = MAISON / ".config" / "ntfy" / "token"  # facultatif
 NOUVELLE_CONSOLE = 0x00000010  # CREATE_NEW_CONSOLE
 SANS_FENETRE = 0x08000000  # CREATE_NO_WINDOW : pas de console qui clignote toutes les 2 min
 HEURE, JOUR, SEMAINE = 3600, 86400, 7 * 86400
+RESERVE = 3  # coupure levée : points gardés par relance.py, pour finir avant le blocage du serveur à 100 %
 
 
 def log(msg):
@@ -109,16 +116,57 @@ def lire_quota():
     return None
 
 
-def pause_5h(maintenant):
-    """Heure de fin de la pause de la coupure 5 h demandée par un autre programme, ou None.
+def lire_fin(nom, maintenant, duree_max):
+    """Heure de fin écrite dans un fichier {"jusqua": epoch}, ou None.
 
-    Fichier pause_5h.json : {"jusqua": epoch}. Au-delà de 12 h il est ignoré : un fichier oublié ou faux ne doit pas
-    désactiver la coupure pour de bon."""
+    Au-delà de duree_max il est ignoré : un fichier oublié ou faux ne doit pas désactiver la coupure pour de bon."""
     try:
-        jusqua = json.loads((DONNEES / "pause_5h.json").read_text(encoding="utf-8"))["jusqua"]
-        return jusqua if maintenant < jusqua <= maintenant + 12 * HEURE else None
+        jusqua = json.loads((DONNEES / nom).read_text(encoding="utf-8"))["jusqua"]
+        return jusqua if maintenant < jusqua <= maintenant + duree_max else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def pause_5h(maintenant):
+    """Fin de la pause de la coupure 5 h demandée par un autre programme (12 h au plus), ou None."""
+    return lire_fin("pause_5h.json", maintenant, 12 * HEURE)
+
+
+def fin_libre(maintenant):
+    """Fin du mode libre demandé par l'utilisateur (commande libre, 7 jours au plus), ou None."""
+    return lire_fin("libre.json", maintenant, SEMAINE)
+
+
+def lire_plage(texte):
+    """« 23h-9h » : (début, fin) en minutes depuis minuit. Une plage illisible est une erreur, jamais ignorée."""
+    m = re.fullmatch(r"(\d{1,2})h(\d{2})?-(\d{1,2})h(\d{2})?", texte.strip().lower())
+    if m:
+        h1, m1, h2, m2 = (int(x or 0) for x in m.groups())
+        if h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60 and (h1, m1) != (h2, m2):
+            return h1 * 60 + m1, h2 * 60 + m2
+    raise argparse.ArgumentTypeError(f"plage illisible : {texte} (exemple : 23h-9h)")
+
+
+def fin_de_nuit(plage, maintenant):
+    """Fin de la nuit en cours, ou None en dehors de la plage."""
+    if not plage:
+        return None
+    debut, fin = plage
+    d = datetime.fromtimestamp(maintenant)
+    minute = d.hour * 60 + d.minute
+    if not (debut <= minute < fin if debut < fin else minute >= debut or minute < fin):
+        return None
+    f = d.replace(hour=fin // 60, minute=fin % 60, second=0, microsecond=0)
+    return (f if f > d else f + timedelta(days=1)).timestamp()
+
+
+def suspension_5h(plage, maintenant):
+    """(fin, raison) de ce qui lève la coupure 5 h en ce moment, ou None."""
+    for fin, raison in ((fin_libre(maintenant), "mode libre"), (pause_5h(maintenant), "pause_5h.json"),
+                        (fin_de_nuit(plage, maintenant), "nuit")):
+        if fin:
+            return fin, raison
+    return None
 
 
 def prochain_mardi_7h(maintenant):
@@ -403,6 +451,44 @@ def commande_relancer(choix):
     return 0
 
 
+def reset_hebdo_connu(maintenant):
+    """Prochaine remise à zéro de la semaine, d'après la dernière mesure, sinon la valeur de secours."""
+    try:
+        reset = json.loads(HISTORIQUE.read_text(encoding="utf-8"))[-1][2]
+        if maintenant < reset <= maintenant + SEMAINE:
+            return reset
+    except (OSError, ValueError, LookupError, TypeError):
+        pass
+    return prochain_mardi_7h(maintenant)
+
+
+def commande_libre(choix, jusqua):
+    """Mode libre : aucune coupure jusqu'à l'heure donnée. Il se termine tout seul."""
+    fichier = DONNEES / "libre.json"
+    if choix == "stop":
+        fichier.unlink(missing_ok=True)
+        log("mode libre arrêté")
+        print("Mode libre arrêté : les limites sont de nouveau surveillées, dès le prochain passage.")
+        return 0
+    maintenant = time.time()
+    if jusqua:
+        import relance  # ici seulement : relance importe ce module
+        try:
+            fin = min(relance.lire_heure(jusqua, maintenant), maintenant + SEMAINE)
+        except ValueError as e:
+            print(e)
+            return 1
+    else:
+        fin = reset_hebdo_connu(maintenant)
+    DONNEES.mkdir(parents=True, exist_ok=True)
+    ecrire_json(fichier, {"jusqua": int(fin)})
+    quand = datetime.fromtimestamp(fin).strftime("%d/%m à %H h %M")
+    log(f"mode libre jusqu'au {quand}")
+    print(f"Mode libre jusqu'au {quand} : aucune session n'est coupée, ni sur 5 h ni sur la semaine. "
+          "Pour arrêter : claude_quota.py libre stop")
+    return 0
+
+
 def notifier(titre, texte, escalade=True):
     """Envoie à la première adresse ntfy qui répond. False si rien n'est parti, ou si ntfy n'est pas configuré."""
     try:
@@ -442,8 +528,12 @@ def noter_quota(quotas, projection, args, maintenant):
         return
     pct5, (pct7, reset7) = quotas["five_hour"][0], quotas["seven_day"]
     ecoule = part_ecoulee(reset7 or prochain_mardi_7h(maintenant), maintenant)
-    motif, _ = decision_hebdo(pct7, ecoule, projection, args.marge_hebdo - 3, args.plafond_hebdo - 3)
-    ecrire_json(QUOTA, {"mesure_le": int(maintenant), "relance_possible": pct5 < args.seuil - 5 and not motif,
+    seuil5 = 100 - RESERVE if suspension_5h(args.nuit, maintenant) else args.seuil - 5
+    if fin_libre(maintenant):
+        semaine_ok = pct7 < 100 - RESERVE
+    else:
+        semaine_ok = not decision_hebdo(pct7, ecoule, projection, args.marge_hebdo - 3, args.plafond_hebdo - 3)[0]
+    ecrire_json(QUOTA, {"mesure_le": int(maintenant), "relance_possible": pct5 < seuil5 and semaine_ok,
                         "resume": f"5 h à {pct5:.0f} %, hebdo à {pct7:.0f} %"})
 
 
@@ -462,10 +552,12 @@ def main():
                     help="après une coupure, prévenir quand la fenêtre 5 h neuve est sous ce pourcentage")
     ap.add_argument("--delai-jarvis", type=int, default=5,
                     help="minutes laissées à Jarvis pour lire l'annonce avant la notification ntfy")
-    ap.add_argument("commande", nargs="?", choices=["sessions", "annonce", "relancer"],
+    ap.add_argument("--nuit", type=lire_plage, metavar="DEBUT-FIN",
+                    help="pas de coupure 5 h dans cette plage, toutes les nuits : 23h-9h")
+    ap.add_argument("commande", nargs="?", choices=["sessions", "annonce", "relancer", "libre"],
                     help="sans commande : mesurer le quota, et couper si besoin avec --reel")
-    ap.add_argument("choix", nargs="?", help="relancer : numéro ou id d'une session de la liste")
-    ap.add_argument("--jusqua", metavar="HEURE", help="relancer tout jusqu'à cette heure : mardi-7h, 7h30")
+    ap.add_argument("choix", nargs="?", help="relancer : numéro ou id d'une session de la liste ; libre : stop")
+    ap.add_argument("--jusqua", metavar="HEURE", help="relancer tout, ou mode libre, jusqu'à cette heure : mardi-7h, 7h30")
     ap.add_argument("--ici", action="store_true", help="avec --jusqua : rester au premier plan")
     args = ap.parse_args()
     if args.commande:
@@ -475,6 +567,10 @@ def main():
             return commande_sessions()
         if args.commande == "annonce":
             return commande_annonce()
+        if args.commande == "libre":
+            if args.choix not in (None, "stop") or (args.choix and args.jusqua):
+                ap.error("libre : rien, --jusqua HEURE, ou stop")
+            return commande_libre(args.choix, args.jusqua)
         if bool(args.choix) == bool(args.jusqua):
             ap.error("relancer : donner une session (numéro ou id), ou --jusqua HEURE pour tout relancer")
         if args.choix:
@@ -510,9 +606,10 @@ def main():
         elif reset and reset - maintenant < args.marge * 60:
             log(f"[{mode}] 5 h : {pct:.0f} %, mais reset à {heure_reset} dans moins de {args.marge} min : "
                 "pas de coupure 5 h")
-        elif pause_5h(maintenant):
-            fin_pause = datetime.fromtimestamp(pause_5h(maintenant)).strftime("%H h %M")
-            log(f"[{mode}] 5 h : {pct:.0f} %, mais coupure 5 h en pause jusqu'à {fin_pause} (pause_5h.json)")
+        elif suspension_5h(args.nuit, maintenant):
+            fin, raison = suspension_5h(args.nuit, maintenant)
+            fin = datetime.fromtimestamp(fin).strftime("%d/%m à %H h %M")
+            log(f"[{mode}] 5 h : {pct:.0f} %, mais coupure 5 h en pause jusqu'au {fin} ({raison})")
         else:
             log(f"[{mode}] 5 h : {pct:.0f} % >= {args.seuil:.0f} %, reset {heure_reset} : limite dépassée")
             depassements.append((mode, "coupe", reset, f"Limite 5 h à {pct:.0f} %", f"à {heure_reset}"))
@@ -526,6 +623,9 @@ def main():
         ecoule = part_ecoulee(reset, maintenant)
         projection = None if force else projeter(pct, reset, maintenant)
         motif, explication = decision_hebdo(pct, ecoule, projection, args.marge_hebdo, args.plafond_hebdo)
+        if motif and fin_libre(maintenant):
+            fin = datetime.fromtimestamp(fin_libre(maintenant)).strftime("%d/%m à %H h %M")
+            motif, explication = None, f"{explication}, mais mode libre jusqu'au {fin}"
         prevu = "inconnue (moins de 24 h de mesures)" if projection is None else f"{projection:.0f} %"
         log(f"[{mode}] hebdo : {pct:.0f} % utilisés, {ecoule:.0f} % de la semaine écoulés, projection {prevu}, "
             f"reset {heure_reset}. Décision : {'limite dépassée, ' if motif else ''}{explication}")
