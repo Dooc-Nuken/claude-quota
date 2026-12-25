@@ -138,13 +138,14 @@ def fin_libre(maintenant):
 
 
 def lire_plage(texte):
-    """« 23h-9h » : (début, fin) en minutes depuis minuit. Une plage illisible est une erreur, jamais ignorée."""
+    """« 23h-9h » : (début, fin) en minutes depuis minuit, 12 h au plus. Une plage fausse est une erreur."""
     m = re.fullmatch(r"(\d{1,2})h(\d{2})?-(\d{1,2})h(\d{2})?", texte.strip().lower())
     if m:
         h1, m1, h2, m2 = (int(x or 0) for x in m.groups())
-        if h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60 and (h1, m1) != (h2, m2):
-            return h1 * 60 + m1, h2 * 60 + m2
-    raise argparse.ArgumentTypeError(f"plage illisible : {texte} (exemple : 23h-9h)")
+        debut, fin = h1 * 60 + m1, h2 * 60 + m2
+        if h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60 and 0 < (fin - debut) % 1440 <= 720:
+            return debut, fin
+    raise argparse.ArgumentTypeError(f"plage illisible ou de plus de 12 h : {texte} (exemple : 23h-9h)")
 
 
 def fin_de_nuit(plage, maintenant):
@@ -451,26 +452,36 @@ def commande_relancer(choix):
     return 0
 
 
-def reset_hebdo_connu(maintenant):
-    """Prochaine remise à zéro de la semaine, d'après la dernière mesure, sinon la valeur de secours."""
+def reset_hebdo_mesure(maintenant):
+    """Prochaine remise à zéro de la semaine d'après la dernière mesure, ou None."""
     try:
         reset = json.loads(HISTORIQUE.read_text(encoding="utf-8"))[-1][2]
-        if maintenant < reset <= maintenant + SEMAINE:
-            return reset
+        return reset if maintenant < reset <= maintenant + SEMAINE else None
     except (OSError, ValueError, LookupError, TypeError):
-        pass
-    return prochain_mardi_7h(maintenant)
+        return None
+
+
+def finir_libre(reset):
+    """Semaine remise à zéro en avance : le mode libre demandé pour l'ancienne semaine s'arrête avec elle."""
+    fichier = DONNEES / "libre.json"
+    try:
+        semaine = json.loads(fichier.read_text(encoding="utf-8")).get("semaine")
+    except (OSError, ValueError, AttributeError):
+        return
+    if semaine and reset and not meme_semaine(semaine, reset):
+        fichier.unlink(missing_ok=True)
+        log("mode libre terminé : la semaine a été remise à zéro")
 
 
 def commande_libre(choix, jusqua):
-    """Mode libre : aucune coupure jusqu'à l'heure donnée. Il se termine tout seul."""
+    """Mode libre : aucune coupure jusqu'à l'heure donnée, ou pour la semaine en cours. Il se termine tout seul."""
     fichier = DONNEES / "libre.json"
     if choix == "stop":
         fichier.unlink(missing_ok=True)
         log("mode libre arrêté")
         print("Mode libre arrêté : les limites sont de nouveau surveillées, dès le prochain passage.")
         return 0
-    maintenant = time.time()
+    maintenant, semaine = time.time(), None
     if jusqua:
         import relance  # ici seulement : relance importe ce module
         try:
@@ -479,9 +490,12 @@ def commande_libre(choix, jusqua):
             print(e)
             return 1
     else:
-        fin = reset_hebdo_connu(maintenant)
+        fin = semaine = reset_hebdo_mesure(maintenant)
+        if not fin:
+            print("Remise à zéro de la semaine inconnue : donne une heure, par exemple --jusqua mardi-7h.")
+            return 1
     DONNEES.mkdir(parents=True, exist_ok=True)
-    ecrire_json(fichier, {"jusqua": int(fin)})
+    ecrire_json(fichier, {"jusqua": int(fin), "semaine": semaine})
     quand = datetime.fromtimestamp(fin).strftime("%d/%m à %H h %M")
     log(f"mode libre jusqu'au {quand}")
     print(f"Mode libre jusqu'au {quand} : aucune session n'est coupée, ni sur 5 h ni sur la semaine. "
@@ -595,6 +609,9 @@ def main():
     if not quotas:
         log(f"[{mode}] pourcentage inconnu : rien n'est fait")
         return 1
+
+    if not force and "seven_day" in quotas:
+        finir_libre(quotas["seven_day"][1])
 
     # Chaque limite dépassée : clé de notification, clé de coupure, reset, raison, heure du reset.
     depassements, motif, projection = [], None, None

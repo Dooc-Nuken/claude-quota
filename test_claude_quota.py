@@ -417,10 +417,11 @@ class CoupureLevee(Base):
         self.assertEqual(fin("23h-9h", 9, 0), None)
         self.assertEqual(fin("0h30-7h15", 0, 29), None)
         self.assertEqual(fin("0h30-7h15", 7, 14), "18 07h15")
+        self.assertEqual(fin("0h30-7h15", 7, 15), None)
         self.assertIsNone(q.fin_de_nuit(None, self.MINUIT))
 
     def test_plage_illisible_refusee(self):
-        for plage in ("23h", "25h-9h", "23h60-9h", "9h-9h", "nuit", ""):
+        for plage in ("23h", "25h-9h", "23h60-9h", "9h-9h", "9h-8h59", "nuit", ""):
             with self.subTest(plage), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.lancer("--reel", "--nuit", plage)
 
@@ -458,12 +459,32 @@ class CoupureLevee(Base):
         self.libre()
         self.assertEqual(q.fin_libre(self.maintenant), mercredi)
 
-    def test_libre_sans_mesure_prend_le_mardi(self):
+    def test_libre_sans_mesure_valable_demande_une_heure(self):
+        self.assertEqual(self.libre()[0], 1)
+        self.sonde(21, 32)
+        self.maintenant = MARDI + 60  # la dernière mesure date de la semaine d'avant
+        self.assertEqual(self.libre()[0], 1)
+        self.assertIsNone(q.fin_libre(self.maintenant))
+
+    def test_libre_s_arrete_si_la_semaine_est_remise_a_zero_en_avance(self):
+        self.sonde(21, 90)
+        taskkill = len(self.taskkill)
         self.libre()
-        self.assertEqual(q.fin_libre(self.maintenant), MARDI)
+        self.sonde(21, 99, reset_hebdo=MARDI + 2)  # même semaine : l'heure donnée par le serveur bouge un peu
+        self.assertEqual(len(self.taskkill), taskkill)
+        self.sonde(21, 70, reset_hebdo=VENDREDI_SOIR + q.SEMAINE)
+        self.assertEqual(len(self.taskkill), taskkill + 1)
+        self.assertIsNone(q.fin_libre(self.maintenant))
+
+    def test_libre_jusqu_a_une_heure_survit_a_la_remise_a_zero(self):
+        self.sonde(21, 32)
+        self.libre("--jusqua", "21h")
+        self.sonde(21, 70, reset_hebdo=VENDREDI_SOIR + q.SEMAINE)
+        self.assertEqual(self.taskkill, [])
 
     def test_libre_stop(self):
-        self.libre()
+        self.sonde(21, 32)
+        self.assertEqual(self.libre()[0], 0)
         self.libre("stop")
         self.libre("stop")  # déjà arrêté : pas d'erreur
         self.passage(21, 96)

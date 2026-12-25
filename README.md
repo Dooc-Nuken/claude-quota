@@ -84,7 +84,7 @@ Si la mesure échoue, rien n'est arrêté.
 
 ## Lever la coupure
 
-**La nuit** : ajouter `--nuit 23h-9h` aux arguments de la tâche planifiée. Dans cette plage, la fenêtre de 5 h peut être utilisée en entier. La semaine reste surveillée. À la fin de la plage, la règle de jour s'applique de nouveau : une session qui travaille encore peut être arrêtée si l'usage est au-dessus du seuil.
+**La nuit** : ajouter `--nuit 23h-9h` aux arguments de la tâche planifiée (12 heures au plus). Dans cette plage, la fenêtre de 5 h peut être utilisée en entier. La semaine reste surveillée. À la fin de la plage, la règle de jour s'applique de nouveau : une session qui travaille encore peut être arrêtée si l'usage est au-dessus du seuil.
 
 **À la demande**, pour utiliser toute la semaine :
 
@@ -94,7 +94,9 @@ python claude_quota.py libre --jusqua 9h   # aucune coupure jusqu'à cette heure
 python claude_quota.py libre stop          # surveiller à nouveau
 ```
 
-Le mode libre lève les deux coupures et se termine tout seul, après 7 jours au plus. À 100 %, c'est le serveur qui bloque. Si l'usage supplémentaire payant est activé sur le compte, rien n'empêche alors de dépasser 100 % et d'être facturé.
+Le mode libre lève les deux coupures et se termine tout seul, après 7 jours au plus. Sans `--jusqua`, il ne vaut que pour la semaine en cours : si elle est remise à zéro en avance, il s'arrête.
+
+La nuit comme en mode libre, c'est le serveur qui bloque à 100 %. Si l'usage supplémentaire payant est activé sur le compte, rien n'empêche alors de dépasser 100 % et d'être facturé.
 
 ## Après une coupure
 
@@ -119,7 +121,7 @@ Cette commande travaille en arrière-plan, une tâche à la fois, dans cet ordre
 
 Elle ne regarde que vos dépôts GitHub clonés dans `~/git`. Ce dossier et les deux labels sont des constantes au début de `relance.py` (`DEPOTS`, `LABEL_PRET`, `LABEL_BLOQUE`).
 
-Elle lit le quota mesuré par la tâche planifiée, qui doit donc tourner avec `--reel`. Si le quota est trop haut au départ, elle attend. Elle s'arrête à l'heure donnée, 5 points avant le seuil de 5 h, ou 3 points avant les seuils hebdomadaires. Quand une coupure est levée (nuit, mode libre), elle va jusqu'à 97 % de cette limite. Un travail interrompu retourne dans la liste.
+Elle lit le quota mesuré par la tâche planifiée, qui doit donc tourner avec `--reel`. Si le quota est trop haut au départ, elle attend. Elle s'arrête à l'heure donnée, 5 points avant le seuil de 5 h, ou 3 points avant les seuils hebdomadaires. Quand une coupure est levée (nuit, mode libre, `pause_5h.json`), elle va jusqu'à 97 % de cette limite. Un travail interrompu retourne dans la liste.
 
 ### Jarvis (facultatif)
 
